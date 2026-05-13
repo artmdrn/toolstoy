@@ -15,7 +15,8 @@ import os
 from datetime import datetime, timedelta, time
 from dotenv import load_dotenv
 from telegram import (
-    Update, InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardRemove
+    Update, InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardRemove,
+    ReplyKeyboardMarkup, KeyboardButton
 )
 from telegram.ext import (
     Application, CommandHandler, MessageHandler, CallbackQueryHandler,
@@ -73,6 +74,57 @@ def approve_keyboard(request_id: int, lng: str = "ru") -> InlineKeyboardMarkup:
     ]])
 
 
+def location_keyboard(lng: str = "ru") -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        [[KeyboardButton(t("share_location_button", lang=lng), request_location=True)]],
+        resize_keyboard=True,
+        one_time_keyboard=True,
+        input_field_placeholder=t("location_placeholder", lang=lng),
+    )
+
+
+RU_GENDER_EXCEPTIONS = {
+    "дрель": "f",
+    "болгарка": "f",
+    "ушм": "f",
+    "ножовка": "f",
+    "ножевка": "f",
+    "ножницы": "pl",
+    "плоскогубцы": "pl",
+    "кусачки": "pl",
+    "тиски": "pl",
+}
+
+RU_ADJECTIVE_FORMS = {
+    "added": {"m": "добавлен", "f": "добавлена", "n": "добавлено", "pl": "добавлены"},
+    "busy": {"m": "занят", "f": "занята", "n": "занято", "pl": "заняты"},
+    "free": {"m": "свободен", "f": "свободна", "n": "свободно", "pl": "свободны"},
+    "returned": {"m": "возвращён", "f": "возвращена", "n": "возвращено", "pl": "возвращены"},
+}
+
+
+def ru_noun_gender(name: str) -> str:
+    """Best-effort gender for Russian tool names: m, f, n, or pl."""
+    word = (name or "").strip().casefold().replace("ё", "е").split()
+    if not word:
+        return "m"
+
+    last = word[-1].strip(".,:;!?()[]{}\"'")
+    if last in RU_GENDER_EXCEPTIONS:
+        return RU_GENDER_EXCEPTIONS[last]
+    if last.endswith(("цы", "ки", "ги", "ши", "щи")):
+        return "pl"
+    if last.endswith(("а", "я", "ь")):
+        return "f"
+    if last.endswith(("о", "е")):
+        return "n"
+    return "m"
+
+
+def ru_adj(name: str, adjective: str) -> str:
+    return RU_ADJECTIVE_FORMS[adjective][ru_noun_gender(name)]
+
+
 # ── /start ─────────────────────────────────────────────────────────────────
 
 async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
@@ -93,19 +145,28 @@ async def receive_name(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
     tg = update.effective_user
     ctx.user_data["onboarding_name"] = name
     ctx.user_data["onboarding_username"] = tg.username or ""
-    await update.message.reply_text(t("ask_location", lang="ru"))
+    await update.message.reply_text(
+        t("ask_location", lang="ru"),
+        reply_markup=location_keyboard("ru"),
+    )
     return ASK_LOCATION
 
 
 async def receive_location(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
-    location = update.message.text.strip()
+    if update.message.location:
+        loc = update.message.location
+        location = f"{loc.latitude:.5f}, {loc.longitude:.5f}"
+    else:
+        location = update.message.text.strip()
+
     tg = update.effective_user
     name = ctx.user_data.pop("onboarding_name", tg.first_name or "")
     username = ctx.user_data.pop("onboarding_username", tg.username or "")
     db.upsert_user(tg.id, username, name, lang="ru", location=location)
     await update.message.reply_text(
         t("registered", name=name),
-        parse_mode="Markdown"
+        parse_mode="Markdown",
+        reply_markup=ReplyKeyboardRemove(),
     )
     return ConversationHandler.END
 
@@ -265,7 +326,7 @@ async def confirm_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> in
             synonyms=p.get("synonyms", []),
         )
         await query.edit_message_text(
-            t("added", lang=lng, name=p["name"]),
+            t("added", lang=lng, name=p["name"], added_word=ru_adj(p["name"], "added")),
             parse_mode="Markdown"
         )
         ctx.user_data.pop("pending", None)
@@ -297,7 +358,7 @@ async def receive_correction(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> 
         synonyms=p.get("synonyms", []),
     )
     await update.message.reply_text(
-        t("added", lang=lng, name=name),
+        t("added", lang=lng, name=name, added_word=ru_adj(name, "added")),
         parse_mode="Markdown"
     )
     ctx.user_data.pop("pending", None)
@@ -332,7 +393,7 @@ async def cmd_search(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             f"👤 {tool['owner_name']}"
             + (f" · @{tool['owner_username']}" if tool['owner_username'] and is_mine else "")
             + f"\n📍 {tool['location'] or 'локация не указана'}\n"
-            f"📊 {'свободен' if tool['status'] == 'free' else '🔴 занят'}"
+            f"📊 {ru_adj(tool['name'], 'free') if tool['status'] == 'free' else '🔴 ' + ru_adj(tool['name'], 'busy')}"
         )
         kb = None if is_mine or tool["status"] != "free" else tool_keyboard(tool["id"], lng)
         if tool.get("photo_id"):
@@ -382,7 +443,7 @@ async def cmd_mine(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     for tool in tools:
         if tool["status"] == "free":
-            lines.append(f"🟢 *{tool['name']}* — свободен")
+            lines.append(f"🟢 *{tool['name']}* — {ru_adj(tool['name'], 'free')}")
         else:
             borrower = tool.get("borrower_name", "?")
             due = tool.get("due_date")
@@ -590,7 +651,10 @@ async def return_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     db.set_tool_status(tool_id, "free", borrower_id=None, due_date=None)
     db.update_karma(update.effective_user.id, 1)  # karma for returning
 
-    await query.edit_message_text(f"✅ *{tool['name']}* возвращён!", parse_mode="Markdown")
+    await query.edit_message_text(
+        f"✅ *{tool['name']}* {ru_adj(tool['name'], 'returned')}!",
+        parse_mode="Markdown"
+    )
     await ctx.bot.send_message(
         chat_id=owner_tg,
         text=f"✅ *{returner['name']}* вернул *{tool['name']}*. Карма растёт 🌱",
@@ -666,7 +730,7 @@ def main():
         ],
         states={
             ASK_NAME:     [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_name)],
-            ASK_LOCATION: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_location)],
+            ASK_LOCATION: [MessageHandler((filters.TEXT & ~filters.COMMAND) | filters.LOCATION, receive_location)],
             CONFIRM_TOOL: [CallbackQueryHandler(confirm_callback, pattern=r"^confirm:")],
             CORRECT_NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_correction)],
         },

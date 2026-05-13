@@ -91,14 +91,17 @@ def location_keyboard(lng: str = "ru") -> ReplyKeyboardMarkup:
 
 def mine_keyboard(tool: dict) -> InlineKeyboardMarkup:
     visibility_icon = "🙈" if tool.get("is_public", 1) else "👁"
-    buttons = [[
-        InlineKeyboardButton("✏️", callback_data=f"mine_edit:{tool['id']}"),
-        InlineKeyboardButton("📷", callback_data=f"mine_photo:{tool['id']}"),
-        InlineKeyboardButton("🏷", callback_data=f"mine_syn:{tool['id']}"),
-        InlineKeyboardButton("📝", callback_data=f"mine_desc:{tool['id']}"),
-        InlineKeyboardButton("📦", callback_data=f"mine_storage:{tool['id']}"),
-        InlineKeyboardButton(visibility_icon, callback_data=f"mine_visibility:{tool['id']}"),
-    ]]
+    buttons = [
+        [
+            InlineKeyboardButton("✏️", callback_data=f"mine_edit:{tool['id']}"),
+            InlineKeyboardButton("📷", callback_data=f"mine_photo:{tool['id']}"),
+            InlineKeyboardButton("🏷", callback_data=f"mine_syn:{tool['id']}"),
+            InlineKeyboardButton("📝", callback_data=f"mine_desc:{tool['id']}"),
+            InlineKeyboardButton("📦", callback_data=f"mine_storage:{tool['id']}"),
+            InlineKeyboardButton(visibility_icon, callback_data=f"mine_visibility:{tool['id']}"),
+        ],
+        [InlineKeyboardButton("Назад", callback_data="mine_back")],
+    ]
     if tool["status"] == "free":
         buttons[0].append(InlineKeyboardButton("🗑", callback_data=f"mine_delete:{tool['id']}"))
     if tool["status"] == "taken":
@@ -159,6 +162,8 @@ RU_ADJECTIVE_FORMS = {
     "busy": {"m": "занят", "f": "занята", "n": "занято", "pl": "заняты"},
     "free": {"m": "свободен", "f": "свободна", "n": "свободно", "pl": "свободны"},
     "returned": {"m": "возвращён", "f": "возвращена", "n": "возвращено", "pl": "возвращены"},
+    "visible": {"m": "виден", "f": "видна", "n": "видно", "pl": "видны"},
+    "hidden": {"m": "скрыт", "f": "скрыта", "n": "скрыто", "pl": "скрыты"},
 }
 
 SYNONYM_RULES = {
@@ -685,7 +690,8 @@ async def mine_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
         tool["is_public"] = 1 if new_public else 0
         await query.edit_message_reply_markup(reply_markup=mine_keyboard(tool))
         await query.message.reply_text(
-            f"✅ *{tool['name']}* теперь {'виден в поиске' if new_public else 'скрыт из поиска'}.",
+            f"✅ *{tool['name']}* теперь "
+            f"{ru_adj(tool['name'], 'visible') if new_public else ru_adj(tool['name'], 'hidden')} в поиске.",
             parse_mode="Markdown",
         )
         return ConversationHandler.END
@@ -698,6 +704,27 @@ async def mine_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
         return ConversationHandler.END
 
     return ConversationHandler.END
+
+
+async def mine_back_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    user = db.get_user(update.effective_user.id)
+    tools = db.get_user_tools(update.effective_user.id)
+
+    if not user:
+        await query.message.reply_text(t("error_not_registered", lang="ru"))
+        return
+    if not tools:
+        await query.message.reply_text(t("mine_empty", lang=lang(update)), parse_mode="Markdown")
+        return
+
+    karma = user.get("karma", 0)
+    level = db.karma_level(karma)
+    await query.message.reply_text(
+        f"{level} · карма {karma}\n\nВаши инструменты:",
+        reply_markup=mine_list_keyboard(tools),
+    )
 
 
 async def receive_tool_name_edit(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
@@ -1365,6 +1392,7 @@ def main():
     app.add_handler(CommandHandler("return", cmd_return))
     app.add_handler(CommandHandler("help",   cmd_help))
     app.add_handler(CallbackQueryHandler(request_callback, pattern=r"^req:"))
+    app.add_handler(CallbackQueryHandler(mine_back_callback, pattern=r"^mine_back$"))
     app.add_handler(CallbackQueryHandler(delete_tool_callback, pattern=r"^mine_delete_(yes|no):\d+$"))
     app.add_handler(CallbackQueryHandler(return_callback,  pattern=r"^return:"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, plain_text_search))

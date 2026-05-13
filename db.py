@@ -133,7 +133,7 @@ def add_tool(owner_id: int, name: str, name_raw: str, category: str,
         return cur.lastrowid
 
 
-def search_tools(query: str, limit: int = 10) -> list[dict]:
+def search_tools(query: str, limit: int = 10, viewer_id: int | None = None) -> list[dict]:
     """
     Case-insensitive search by name, English name, category, and synonyms.
 
@@ -147,13 +147,15 @@ def search_tools(query: str, limit: int = 10) -> list[dict]:
         return []
 
     with get_conn() as conn:
+        params = () if viewer_id is None else (viewer_id,)
+        visibility_clause = "t.is_public = 1" if viewer_id is None else "(t.is_public = 1 OR t.owner_id = ?)"
         rows = conn.execute("""
             SELECT t.*, u.name as owner_name, u.username as owner_username, u.location
             FROM tools t
             JOIN users u ON t.owner_id = u.tg_id
-            WHERE t.is_public = 1
+            WHERE """ + visibility_clause + """
             ORDER BY t.created_at DESC
-        """).fetchall()
+        """, params).fetchall()
 
     matches = []
     for row in rows:

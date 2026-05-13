@@ -142,7 +142,14 @@ def synonyms_edit_keyboard(tool_id: int) -> InlineKeyboardMarkup:
             InlineKeyboardButton("Оставить", callback_data=f"syn_keep:{tool_id}"),
             InlineKeyboardButton("Очистить", callback_data=f"syn_clear:{tool_id}"),
         ],
+        [InlineKeyboardButton("Вернуться", callback_data=f"edit_back:{tool_id}")],
     ])
+
+
+def edit_back_keyboard(tool_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("Вернуться", callback_data=f"edit_back:{tool_id}")
+    ]])
 
 
 RU_GENDER_EXCEPTIONS = {
@@ -543,7 +550,7 @@ async def cmd_search(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(t("search_prompt", lang=lng))
         return
 
-    results = db.search_tools(query_text)
+    results = db.search_tools(query_text, viewer_id=update.effective_user.id)
 
     if not results:
         await update.message.reply_text(t("search_empty", lang=lng), parse_mode="Markdown")
@@ -556,6 +563,9 @@ async def cmd_search(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     for tool in results:
         is_mine = tool["owner_id"] == update.effective_user.id
+        own_visibility = ""
+        if is_mine and not tool.get("is_public", 1):
+            own_visibility = f"\n🙈 {ru_adj(tool['name'], 'hidden')} из поиска для соседей"
         text = (
             f"🔧 *{tool['name']}*\n"
             + (f"📝 {tool['description']}\n" if tool.get("description") else "")
@@ -563,6 +573,7 @@ async def cmd_search(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             + (f" · @{tool['owner_username']}" if tool['owner_username'] and is_mine else "")
             + f"\n📍 {tool['location'] or 'локация не указана'}\n"
             + f"📊 {ru_adj(tool['name'], 'free') if tool['status'] == 'free' else '🔴 ' + ru_adj(tool['name'], 'busy')}"
+            + own_visibility
         )
         kb = None if is_mine or tool["status"] != "free" else tool_keyboard(tool["id"], lng)
         if tool.get("photo_id"):
@@ -643,12 +654,20 @@ async def mine_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
 
     if action == "mine_edit":
         ctx.user_data["editing_tool_id"] = tool_id
-        await query.message.reply_text(f"Новое название для *{tool['name']}*:", parse_mode="Markdown")
+        await query.message.reply_text(
+            f"Новое название для *{tool['name']}*:",
+            parse_mode="Markdown",
+            reply_markup=edit_back_keyboard(tool_id),
+        )
         return EDIT_TOOL_NAME
 
     if action == "mine_photo":
         ctx.user_data["editing_tool_id"] = tool_id
-        await query.message.reply_text(f"Отправьте новое фото для *{tool['name']}*.", parse_mode="Markdown")
+        await query.message.reply_text(
+            f"Отправьте новое фото для *{tool['name']}*.",
+            parse_mode="Markdown",
+            reply_markup=edit_back_keyboard(tool_id),
+        )
         return EDIT_TOOL_PHOTO
 
     if action == "mine_syn":
@@ -668,6 +687,7 @@ async def mine_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
             f"Примечание к *{tool['name']}* сейчас: {current}\n\n"
             "Напишите описание, например: `бензиновая, самоходная` или /clear.",
             parse_mode="Markdown",
+            reply_markup=edit_back_keyboard(tool_id),
         )
         return EDIT_TOOL_DESCRIPTION
 
@@ -678,6 +698,7 @@ async def mine_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
             f"Где лежит *{tool['name']}*?\nСейчас: {current}\n\n"
             "Напишите место, например: `гараж, стеллаж 2` или /clear.",
             parse_mode="Markdown",
+            reply_markup=edit_back_keyboard(tool_id),
         )
         return EDIT_TOOL_STORAGE
 
@@ -725,6 +746,39 @@ async def mine_back_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         f"{level} · карма {karma}\n\nВаши инструменты:",
         reply_markup=mine_list_keyboard(tools),
     )
+
+
+async def show_mine_card(message, tool: dict):
+    text = mine_card_text(tool)
+    if tool.get("photo_id"):
+        try:
+            await message.reply_photo(
+                photo=tool["photo_id"],
+                caption=text,
+                parse_mode="Markdown",
+                reply_markup=mine_keyboard(tool),
+            )
+            return
+        except Exception:
+            log.exception("Failed to send tool card photo; falling back to text")
+    await message.reply_text(text, parse_mode="Markdown", reply_markup=mine_keyboard(tool))
+
+
+async def edit_back_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    await query.answer()
+    _, tool_id_str = query.data.split(":")
+    tool_id = int(tool_id_str)
+    ctx.user_data.pop("editing_tool_id", None)
+
+    tool = db.get_tool(tool_id)
+    if not tool or tool["owner_id"] != update.effective_user.id:
+        await query.answer("Это не ваш инструмент", show_alert=True)
+        return ConversationHandler.END
+
+    await query.edit_message_reply_markup(reply_markup=None)
+    await show_mine_card(query.message, tool)
+    return ConversationHandler.END
 
 
 async def receive_tool_name_edit(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
@@ -1354,21 +1408,28 @@ def main():
             CallbackQueryHandler(return_confirmation_callback, pattern=r"^return_(ok|no):\d+:\d+$"),
         ],
         states={
-            EDIT_TOOL_NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_tool_name_edit)],
+            EDIT_TOOL_NAME: [
+                CallbackQueryHandler(edit_back_callback, pattern=r"^edit_back:\d+$"),
+                MessageHandler(filters.TEXT & ~filters.COMMAND, receive_tool_name_edit),
+            ],
             EDIT_TOOL_PHOTO: [
+                CallbackQueryHandler(edit_back_callback, pattern=r"^edit_back:\d+$"),
                 MessageHandler(filters.PHOTO | filters.Document.IMAGE, receive_tool_photo_edit),
             ],
             EDIT_TOOL_SYNONYMS: [
+                CallbackQueryHandler(edit_back_callback, pattern=r"^edit_back:\d+$"),
                 CallbackQueryHandler(synonyms_choice_callback, pattern=r"^syn_(auto|keep|clear):\d+$"),
                 MessageHandler(filters.TEXT & ~filters.COMMAND, receive_tool_synonyms_edit),
                 CommandHandler("clear", clear_tool_synonyms),
                 CommandHandler("skip", keep_tool_synonyms),
             ],
             EDIT_TOOL_DESCRIPTION: [
+                CallbackQueryHandler(edit_back_callback, pattern=r"^edit_back:\d+$"),
                 MessageHandler(filters.TEXT & ~filters.COMMAND, receive_tool_description_edit),
                 CommandHandler("clear", clear_tool_description),
             ],
             EDIT_TOOL_STORAGE: [
+                CallbackQueryHandler(edit_back_callback, pattern=r"^edit_back:\d+$"),
                 MessageHandler(filters.TEXT & ~filters.COMMAND, receive_tool_storage_edit),
                 CommandHandler("clear", clear_tool_storage),
             ],

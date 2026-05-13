@@ -209,6 +209,26 @@ def update_tool_name(tool_id: int, owner_id: int, name: str) -> bool:
         return cur.rowcount > 0
 
 
+def update_tool_photo(tool_id: int, owner_id: int, photo_id: str) -> bool:
+    with get_conn() as conn:
+        cur = conn.execute("""
+            UPDATE tools SET photo_id = ?, updated_at = datetime('now')
+            WHERE id = ? AND owner_id = ?
+        """, (photo_id, tool_id, owner_id))
+        return cur.rowcount > 0
+
+
+def update_tool_synonyms(tool_id: int, owner_id: int, synonyms: list[str]) -> bool:
+    import json
+    syn_json = json.dumps(synonyms, ensure_ascii=False)
+    with get_conn() as conn:
+        cur = conn.execute("""
+            UPDATE tools SET synonyms = ?, updated_at = datetime('now')
+            WHERE id = ? AND owner_id = ?
+        """, (syn_json, tool_id, owner_id))
+        return cur.rowcount > 0
+
+
 def delete_tool(tool_id: int, owner_id: int) -> bool:
     with get_conn() as conn:
         cur = conn.execute("""

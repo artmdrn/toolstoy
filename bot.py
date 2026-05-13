@@ -12,6 +12,7 @@ Flows:
 
 import logging
 import os
+import json
 from datetime import datetime, timedelta, time
 from dotenv import load_dotenv
 from telegram import (
@@ -41,8 +42,9 @@ if not BOT_TOKEN:
 # ── Conversation states ────────────────────────────────────────────────────
 (
     ASK_NAME, ASK_LOCATION, CONFIRM_TOOL, CORRECT_NAME,
-    ASK_DURATION, ASK_NOTES, EDIT_TOOL_NAME, RETURN_OWNER_NOTE,
-) = range(8)
+    ASK_DURATION, ASK_NOTES, EDIT_TOOL_NAME, EDIT_TOOL_PHOTO,
+    EDIT_TOOL_SYNONYMS, RETURN_OWNER_NOTE,
+) = range(10)
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────
@@ -87,12 +89,16 @@ def location_keyboard(lng: str = "ru") -> ReplyKeyboardMarkup:
 
 
 def mine_keyboard(tool: dict) -> InlineKeyboardMarkup:
-    buttons = [[InlineKeyboardButton("✏️ Название", callback_data=f"mine_edit:{tool['id']}")]]
+    buttons = [[
+        InlineKeyboardButton("✏️", callback_data=f"mine_edit:{tool['id']}"),
+        InlineKeyboardButton("📷", callback_data=f"mine_photo:{tool['id']}"),
+        InlineKeyboardButton("🏷", callback_data=f"mine_syn:{tool['id']}"),
+    ]]
     if tool["status"] == "free":
-        buttons[0].append(InlineKeyboardButton("🗑 Удалить", callback_data=f"mine_delete:{tool['id']}"))
+        buttons[0].append(InlineKeyboardButton("🗑", callback_data=f"mine_delete:{tool['id']}"))
     if tool["status"] == "taken":
         buttons.append([
-            InlineKeyboardButton("✅ Вернули", callback_data=f"owner_return:{tool['id']}")
+            InlineKeyboardButton("✅", callback_data=f"owner_return:{tool['id']}")
         ])
     return InlineKeyboardMarkup(buttons)
 
@@ -169,6 +175,22 @@ def owned_tool_status(tool: dict) -> str:
         return f"🟠 {borrower} держит до {due_dt.strftime('%d.%m')} ({days_left} дн.)"
 
     return f"🟠 {borrower} держит"
+
+
+def parse_synonyms(text: str) -> list[str]:
+    return [
+        item.strip()
+        for item in text.replace("\n", ",").split(",")
+        if item.strip()
+    ]
+
+
+def format_synonyms(tool: dict) -> str:
+    try:
+        synonyms = json.loads(tool.get("synonyms") or "[]")
+    except json.JSONDecodeError:
+        synonyms = []
+    return ", ".join(synonyms) if synonyms else "нет"
 
 
 # ── /start ─────────────────────────────────────────────────────────────────
@@ -512,6 +534,20 @@ async def mine_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
         await query.message.reply_text(f"Новое название для *{tool['name']}*:", parse_mode="Markdown")
         return EDIT_TOOL_NAME
 
+    if action == "mine_photo":
+        ctx.user_data["editing_tool_id"] = tool_id
+        await query.message.reply_text(f"Отправьте новое фото для *{tool['name']}*.", parse_mode="Markdown")
+        return EDIT_TOOL_PHOTO
+
+    if action == "mine_syn":
+        ctx.user_data["editing_tool_id"] = tool_id
+        await query.message.reply_text(
+            f"Синонимы для *{tool['name']}* сейчас: {format_synonyms(tool)}\n\n"
+            "Напишите новый список через запятую или /clear, чтобы очистить.",
+            parse_mode="Markdown",
+        )
+        return EDIT_TOOL_SYNONYMS
+
     if action == "mine_delete":
         if tool["status"] != "free":
             await query.answer("Нельзя удалить инструмент, пока он у кого-то на руках", show_alert=True)
@@ -539,6 +575,62 @@ async def receive_tool_name_edit(update: Update, ctx: ContextTypes.DEFAULT_TYPE)
         return ConversationHandler.END
 
     await update.message.reply_text(f"✅ Теперь это *{name}*.", parse_mode="Markdown")
+    return ConversationHandler.END
+
+
+async def receive_tool_photo_edit(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    tool_id = ctx.user_data.pop("editing_tool_id", None)
+    if not tool_id:
+        await update.message.reply_text("Не нашёл инструмент для редактирования.")
+        return ConversationHandler.END
+
+    photo_id = None
+    if update.message.photo:
+        photo_id = update.message.photo[-1].file_id
+    elif update.message.document and (update.message.document.mime_type or "").startswith("image/"):
+        photo_id = update.message.document.file_id
+
+    if not photo_id:
+        await update.message.reply_text("Отправьте фото или картинку файлом.")
+        ctx.user_data["editing_tool_id"] = tool_id
+        return EDIT_TOOL_PHOTO
+
+    ok = db.update_tool_photo(tool_id, update.effective_user.id, photo_id)
+    if not ok:
+        await update.message.reply_text("Не получилось обновить фото.")
+        return ConversationHandler.END
+
+    await update.message.reply_text("✅ Фото обновлено.")
+    return ConversationHandler.END
+
+
+async def receive_tool_synonyms_edit(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    tool_id = ctx.user_data.pop("editing_tool_id", None)
+    if not tool_id:
+        await update.message.reply_text("Не нашёл инструмент для редактирования.")
+        return ConversationHandler.END
+
+    synonyms = parse_synonyms(update.message.text)
+    ok = db.update_tool_synonyms(tool_id, update.effective_user.id, synonyms)
+    if not ok:
+        await update.message.reply_text("Не получилось обновить синонимы.")
+        return ConversationHandler.END
+
+    if synonyms:
+        await update.message.reply_text(f"✅ Синонимы обновлены: {', '.join(synonyms)}")
+    else:
+        await update.message.reply_text("✅ Синонимы очищены.")
+    return ConversationHandler.END
+
+
+async def clear_tool_synonyms(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    tool_id = ctx.user_data.pop("editing_tool_id", None)
+    if not tool_id:
+        await update.message.reply_text("Не нашёл инструмент для редактирования.")
+        return ConversationHandler.END
+
+    ok = db.update_tool_synonyms(tool_id, update.effective_user.id, [])
+    await update.message.reply_text("✅ Синонимы очищены." if ok else "Не получилось очистить синонимы.")
     return ConversationHandler.END
 
 
@@ -972,12 +1064,19 @@ def main():
     # Owner tool management + owner-confirmed returns.
     management_conv = ConversationHandler(
         entry_points=[
-            CallbackQueryHandler(mine_callback, pattern=r"^mine_(edit|delete):\d+$"),
+            CallbackQueryHandler(mine_callback, pattern=r"^mine_(edit|photo|syn|delete):\d+$"),
             CallbackQueryHandler(owner_return_from_mine_callback, pattern=r"^owner_return:\d+$"),
             CallbackQueryHandler(return_confirmation_callback, pattern=r"^return_(ok|no):\d+:\d+$"),
         ],
         states={
             EDIT_TOOL_NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_tool_name_edit)],
+            EDIT_TOOL_PHOTO: [
+                MessageHandler(filters.PHOTO | filters.Document.IMAGE, receive_tool_photo_edit),
+            ],
+            EDIT_TOOL_SYNONYMS: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, receive_tool_synonyms_edit),
+                CommandHandler("clear", clear_tool_synonyms),
+            ],
             RETURN_OWNER_NOTE: [
                 MessageHandler(filters.TEXT & ~filters.COMMAND, receive_return_note),
                 CommandHandler("skip", skip_return_note),

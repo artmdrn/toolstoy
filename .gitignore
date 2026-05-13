@@ -216,3 +216,16 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+
+#project-specific
+.env
+venv/
+__pycache__/
+*.pyc
+*.db
+*.sqlite
+*.log
+uploads/
+images/
+.DS_Store

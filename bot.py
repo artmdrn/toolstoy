@@ -1,0 +1,717 @@
+"""
+Toolstoy Bot — main entry point.
+
+Flows:
+  /start           → register
+  photo            → recognize → confirm → add
+  /search [query]  → find tools
+  /mine            → my tools
+  [Попросить]      → send request to owner
+  owner reply      → approve / decline
+"""
+
+import logging
+import os
+from datetime import datetime, timedelta, time
+from dotenv import load_dotenv
+from telegram import (
+    Update, InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardRemove
+)
+from telegram.ext import (
+    Application, CommandHandler, MessageHandler, CallbackQueryHandler,
+    ConversationHandler, filters, ContextTypes
+)
+import db
+import ai
+from i18n import t
+
+load_dotenv()
+
+logging.basicConfig(
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    level=logging.INFO
+)
+log = logging.getLogger(__name__)
+
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+if not BOT_TOKEN:
+    raise RuntimeError("BOT_TOKEN is not set. Put it into .env or export it in the environment.")
+
+# ── Conversation states ────────────────────────────────────────────────────
+ASK_NAME, ASK_LOCATION, CONFIRM_TOOL, CORRECT_NAME, ASK_DURATION, ASK_NOTES = range(6)
+
+
+# ── Helpers ────────────────────────────────────────────────────────────────
+
+def lang(update: Update) -> str:
+    user = db.get_user(update.effective_user.id)
+    return user["lang"] if user else "ru"
+
+
+def confidence_label(level: str, lng: str) -> str:
+    return t(f"confidence_{level}", lang=lng)
+
+
+def tool_keyboard(tool_id: int, lng: str = "ru") -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("📩 Попросить", callback_data=f"req:{tool_id}")
+    ]])
+
+
+def confirm_keyboard(lng: str = "ru") -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("✅ Да", callback_data="confirm:yes"),
+        InlineKeyboardButton("✏️ Исправить", callback_data="confirm:edit"),
+        InlineKeyboardButton("❌ Отмена", callback_data="confirm:no"),
+    ]])
+
+
+def approve_keyboard(request_id: int, lng: str = "ru") -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("✅ Разрешить", callback_data=f"approve:{request_id}"),
+        InlineKeyboardButton("❌ Отказать",  callback_data=f"decline:{request_id}"),
+    ]])
+
+
+# ── /start ─────────────────────────────────────────────────────────────────
+
+async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    tg = update.effective_user
+    lng = "ru"  # default; TODO: detect from tg.language_code
+
+    existing = db.get_user(tg.id)
+    if existing:
+        await update.message.reply_text(t("welcome", lang=lng), parse_mode="Markdown")
+        return ConversationHandler.END
+
+    await update.message.reply_text(t("ask_name", lang=lng))
+    return ASK_NAME
+
+
+async def receive_name(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    name = update.message.text.strip()
+    tg = update.effective_user
+    ctx.user_data["onboarding_name"] = name
+    ctx.user_data["onboarding_username"] = tg.username or ""
+    await update.message.reply_text(t("ask_location", lang="ru"))
+    return ASK_LOCATION
+
+
+async def receive_location(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    location = update.message.text.strip()
+    tg = update.effective_user
+    name = ctx.user_data.pop("onboarding_name", tg.first_name or "")
+    username = ctx.user_data.pop("onboarding_username", tg.username or "")
+    db.upsert_user(tg.id, username, name, lang="ru", location=location)
+    await update.message.reply_text(
+        t("registered", name=name),
+        parse_mode="Markdown"
+    )
+    return ConversationHandler.END
+
+
+async def cmd_location(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    lng = lang(update)
+    user = db.get_user(update.effective_user.id)
+    if not user:
+        await update.message.reply_text(t("error_not_registered", lang=lng))
+        return
+    location = " ".join(ctx.args).strip()
+    if not location:
+        current = user.get("location") or "не указан"
+        await update.message.reply_text(f"Текущая локация: {current}\nЧтобы изменить: /location Manosque")
+        return
+    db.set_user_location(update.effective_user.id, location)
+    await update.message.reply_text(f"✅ Локация обновлена: {location}")
+
+
+async def cmd_add(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    lng = lang(update)
+    if not db.get_user(update.effective_user.id):
+        await update.message.reply_text(t("error_not_registered", lang=lng))
+        return
+    await update.message.reply_text(t("send_photo", lang=lng))
+
+
+# ── Photo → recognize → confirm ───────────────────────────────────────────
+
+async def receive_image_document(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    """Accept images sent as files, not only Telegram-compressed photos."""
+    lng = lang(update)
+    user = db.get_user(update.effective_user.id)
+    if not user:
+        await update.message.reply_text(t("error_not_registered", lang=lng))
+        return ConversationHandler.END
+
+    doc = update.message.document
+    if not doc or not (doc.mime_type or "").startswith("image/"):
+        return ConversationHandler.END
+
+    await update.message.reply_text(t("recognizing", lang=lng))
+    file = await ctx.bot.get_file(doc.file_id)
+    image_bytes = await file.download_as_bytearray()
+
+    try:
+        result = ai.recognize_tool(bytes(image_bytes))
+    except Exception:
+        log.exception("AI recognition failed")
+        ctx.user_data["pending"] = {
+            "name": "", "name_raw": "", "category": "other",
+            "photo_id": doc.file_id, "confidence": "low", "synonyms": [],
+        }
+        await update.message.reply_text(
+            t("error_recognition_failed", lang=lng) + "\n\nНапиши название инструмента вручную — я всё равно добавлю его в базу."
+        )
+        return CORRECT_NAME
+
+    ctx.user_data["pending"] = {
+        "name": result["name_ru"],
+        "name_raw": result.get("name_en", ""),
+        "category": result.get("category", "other"),
+        "photo_id": doc.file_id,
+        "confidence": result.get("confidence", "low"),
+        "synonyms": list(dict.fromkeys(
+            result.get("synonyms_ru", []) + result.get("synonyms_en", []) + [result.get("name_en", "")]
+        )),
+    }
+
+    conf_label = confidence_label(result.get("confidence", "low"), lng)
+    syns = result.get("synonyms_ru", [])
+    syn_line = f"\nТакже: _{', '.join(syns)}_" if syns else ""
+    await update.message.reply_text(
+        f"Определил: *{result['name_ru']}*\n"
+        f"Категория: {result.get('category', '—')}\n"
+        f"Уверенность: {conf_label}"
+        f"{syn_line}\n\nДобавляем?",
+        parse_mode="Markdown",
+        reply_markup=confirm_keyboard(lng)
+    )
+    return CONFIRM_TOOL
+
+
+async def receive_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    lng = lang(update)
+    user = db.get_user(update.effective_user.id)
+    if not user:
+        await update.message.reply_text(t("error_not_registered", lang=lng))
+        return ConversationHandler.END
+
+    await update.message.reply_text(t("recognizing", lang=lng))
+
+    # Download highest-res photo
+    photo = update.message.photo[-1]
+    file = await ctx.bot.get_file(photo.file_id)
+    image_bytes = await file.download_as_bytearray()
+
+    try:
+        result = ai.recognize_tool(bytes(image_bytes))
+    except Exception as e:
+        log.exception("AI recognition failed")
+        ctx.user_data["pending"] = {
+            "name": "",
+            "name_raw": "",
+            "category": "other",
+            "photo_id": photo.file_id,
+            "confidence": "low",
+            "synonyms": [],
+        }
+        await update.message.reply_text(
+            t("error_recognition_failed", lang=lng) + "\n\nНапиши название инструмента вручную — я всё равно добавлю его в базу."
+        )
+        return CORRECT_NAME
+
+    # Store in context for confirmation step
+    ctx.user_data["pending"] = {
+        "name": result["name_ru"],
+        "name_raw": result.get("name_en", ""),
+        "category": result.get("category", "other"),
+        "photo_id": photo.file_id,
+        "confidence": result.get("confidence", "low"),
+        "synonyms": list(dict.fromkeys(
+            result.get("synonyms_ru", [])
+            + result.get("synonyms_en", [])
+            + [result.get("name_en", "")]
+        )),
+    }
+
+    conf_label = confidence_label(result.get("confidence", "low"), lng)
+    syns = result.get("synonyms_ru", [])
+    syn_line = f"\nТакже: _{', '.join(syns)}_" if syns else ""
+    await update.message.reply_text(
+        f"Определил: *{result['name_ru']}*\n"
+        f"Категория: {result.get('category', '—')}\n"
+        f"Уверенность: {conf_label}"
+        f"{syn_line}\n\nДобавляем?",
+        parse_mode="Markdown",
+        reply_markup=confirm_keyboard(lng)
+    )
+    return CONFIRM_TOOL
+
+
+async def confirm_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    await query.answer()
+    lng = lang(update)
+    action = query.data.split(":")[1]
+
+    if action == "yes":
+        p = ctx.user_data.get("pending", {})
+        db.add_tool(
+            owner_id=update.effective_user.id,
+            name=p["name"],
+            name_raw=p["name_raw"],
+            category=p["category"],
+            photo_id=p["photo_id"],
+            synonyms=p.get("synonyms", []),
+        )
+        await query.edit_message_text(
+            t("added", lang=lng, name=p["name"]),
+            parse_mode="Markdown"
+        )
+        ctx.user_data.pop("pending", None)
+        return ConversationHandler.END
+
+    elif action == "edit":
+        await query.edit_message_text(t("ask_correct_name", lang=lng))
+        return CORRECT_NAME
+
+    else:  # no / cancel
+        await query.edit_message_text(t("cancelled", lang=lng))
+        ctx.user_data.pop("pending", None)
+        return ConversationHandler.END
+
+
+async def receive_correction(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    lng = lang(update)
+    name = update.message.text.strip()
+    p = ctx.user_data.get("pending", {})
+    p["name"] = name
+    ctx.user_data["pending"] = p
+
+    db.add_tool(
+        owner_id=update.effective_user.id,
+        name=name,
+        name_raw=p.get("name_raw", ""),
+        category=p.get("category", "other"),
+        photo_id=p.get("photo_id", ""),
+        synonyms=p.get("synonyms", []),
+    )
+    await update.message.reply_text(
+        t("added", lang=lng, name=name),
+        parse_mode="Markdown"
+    )
+    ctx.user_data.pop("pending", None)
+    return ConversationHandler.END
+
+
+# ── /search ────────────────────────────────────────────────────────────────
+
+async def cmd_search(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    lng = lang(update)
+    query_text = " ".join(ctx.args) if ctx.args else ""
+
+    if not query_text:
+        await update.message.reply_text(t("search_prompt", lang=lng))
+        return
+
+    results = db.search_tools(query_text)
+
+    if not results:
+        await update.message.reply_text(t("search_empty", lang=lng), parse_mode="Markdown")
+        return
+
+    await update.message.reply_text(
+        t("search_results", lang=lng, count=len(results)),
+        parse_mode="Markdown"
+    )
+
+    for tool in results:
+        is_mine = tool["owner_id"] == update.effective_user.id
+        text = (
+            f"🔧 *{tool['name']}*\n"
+            f"👤 {tool['owner_name']}"
+            + (f" · @{tool['owner_username']}" if tool['owner_username'] and is_mine else "")
+            + f"\n📍 {tool['location'] or 'локация не указана'}\n"
+            f"📊 {'свободен' if tool['status'] == 'free' else '🔴 занят'}"
+        )
+        kb = None if is_mine or tool["status"] != "free" else tool_keyboard(tool["id"], lng)
+        if tool.get("photo_id"):
+            try:
+                await update.message.reply_photo(
+                    photo=tool["photo_id"],
+                    caption=text,
+                    parse_mode="Markdown",
+                    reply_markup=kb,
+                )
+            except Exception:
+                log.exception("Failed to send tool photo; falling back to text")
+                await update.message.reply_text(text, parse_mode="Markdown", reply_markup=kb)
+        else:
+            await update.message.reply_text(text, parse_mode="Markdown", reply_markup=kb)
+
+
+async def plain_text_search(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Fallback: any text outside conversation → treat as search."""
+    ctx.args = update.message.text.split()
+    await cmd_search(update, ctx)
+
+
+# ── /mine ──────────────────────────────────────────────────────────────────
+
+async def cmd_mine(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    lng = lang(update)
+    tools = db.get_user_tools(update.effective_user.id)
+    user = db.get_user(update.effective_user.id)
+
+    if not user:
+        await update.message.reply_text(t("error_not_registered", lang=lng))
+        return
+
+    karma = user.get("karma", 0)
+    level = db.karma_level(karma)
+
+    if not tools:
+        await update.message.reply_text(
+            f"{level} · карма {karma}\n\n" + t("mine_empty", lang=lng),
+            parse_mode="Markdown"
+        )
+        return
+
+    today = datetime.now().date()
+    lines = [f"{level} · карма {karma}\n"]
+
+    for tool in tools:
+        if tool["status"] == "free":
+            lines.append(f"🟢 *{tool['name']}* — свободен")
+        else:
+            borrower = tool.get("borrower_name", "?")
+            due = tool.get("due_date")
+            if due:
+                due_dt = datetime.strptime(due, "%Y-%m-%d").date()
+                days_left = (due_dt - today).days
+                if days_left < 0:
+                    status = f"🔴 у {borrower} — просрочен на {abs(days_left)} дн."
+                elif days_left == 0:
+                    status = f"🟡 у {borrower} — вернуть сегодня"
+                else:
+                    status = f"🟠 у {borrower} до {due_dt.strftime('%d.%m')} ({days_left} дн.)"
+            else:
+                status = f"🟠 у {borrower}"
+            if tool.get("notes"):
+                status += f"\n   📝 {tool['notes']}"
+            lines.append(f"*{tool['name']}* — {status}")
+
+    await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
+
+
+# ── Request flow ───────────────────────────────────────────────────────────
+
+async def request_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    lng = lang(update)
+
+    tool_id = int(query.data.split(":")[1])
+    tool = db.get_tool(tool_id)
+    if not tool:
+        await query.answer("Инструмент не найден", show_alert=True)
+        return
+
+    requester = db.get_user(update.effective_user.id)
+    if not requester:
+        await query.answer(t("error_not_registered", lang=lng), show_alert=True)
+        return
+
+    req_id = db.create_request(tool_id, update.effective_user.id)
+
+    # Notify owner
+    await ctx.bot.send_message(
+        chat_id=tool["owner_id"],
+        text=t("request_received",
+               lang=lng,
+               requester=requester["name"],
+               tool=tool["name"]),
+        parse_mode="Markdown",
+        reply_markup=approve_keyboard(req_id, lng)
+    )
+
+    await query.edit_message_reply_markup(reply_markup=None)
+    await query.message.reply_text(
+        t("request_sent", lang=lng, owner=tool["owner_name"]),
+        parse_mode="Markdown"
+    )
+
+
+async def approve_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    lng = lang(update)
+
+    action, req_id_str = query.data.split(":")
+    req_id = int(req_id_str)
+    req = db.get_request(req_id)
+    if not req:
+        return
+
+    tool = db.get_tool(req["tool_id"])
+    requester = db.get_user(req["requester_id"])
+    owner = db.get_user(update.effective_user.id)
+
+    if action == "approve":
+        db.update_request_status(req_id, "approved")
+        # Ask owner for duration before finalising
+        ctx.user_data["approving"] = {
+            "req_id": req_id,
+            "tool_id": req["tool_id"],
+            "requester_id": req["requester_id"],
+            "requester_name": requester["name"],
+            "requester_username": requester.get("username", ""),
+        }
+        await query.edit_message_text(
+            f"На сколько дней одалживаешь *{tool['name']}* для {requester['name']}?\n"
+            f"_(Напиши число, например: 3)_",
+            parse_mode="Markdown"
+        )
+        return ASK_DURATION
+
+    else:  # decline
+        db.update_request_status(req_id, "declined")
+        await ctx.bot.send_message(
+            chat_id=req["requester_id"],
+            text=t("request_declined", lang=lng, owner=owner["name"]),
+            parse_mode="Markdown"
+        )
+        await query.edit_message_text(
+            t("owner_declined", lang=lng, requester=requester["name"]),
+            parse_mode="Markdown"
+        )
+
+
+async def receive_duration(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    lng = lang(update)
+    text = update.message.text.strip()
+    try:
+        days = int(text)
+    except ValueError:
+        await update.message.reply_text("Напиши число дней, например: 3")
+        return ASK_DURATION
+
+    a = ctx.user_data.get("approving", {})
+    due = (datetime.now() + timedelta(days=days)).strftime("%Y-%m-%d")
+    due_display = (datetime.now() + timedelta(days=days)).strftime("%d.%m")
+
+    ctx.user_data["approving"]["due_date"] = due
+    ctx.user_data["approving"]["due_display"] = due_display
+
+    await update.message.reply_text(
+        f"Есть особые условия? Напиши или /skip",
+    )
+    return ASK_NOTES
+
+
+async def receive_notes(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    notes = update.message.text.strip()
+    if notes.startswith("/skip"):
+        notes = ""
+    return await _finalise_approval(update, ctx, notes)
+
+
+async def skip_notes(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    return await _finalise_approval(update, ctx, notes="")
+
+
+async def _finalise_approval(update: Update, ctx: ContextTypes.DEFAULT_TYPE, notes: str) -> int:
+    lng = lang(update)
+    a = ctx.user_data.pop("approving", {})
+    due_date = a.get("due_date")
+    due_display = a.get("due_display", "—")
+
+    db.set_tool_status(a["tool_id"], "taken", a["requester_id"], due_date=due_date, notes=notes)
+    db.update_karma(update.effective_user.id, 1)  # karma for sharing
+
+    notes_line = f"\n📝 Условия: {notes}" if notes else ""
+    await ctx.bot.send_message(
+        chat_id=a["requester_id"],
+        text=(
+            f"✅ *{db.get_user(update.effective_user.id)['name']}* разрешил!\n"
+            f"Напишите им: @{db.get_user(update.effective_user.id).get('username', '—')}\n"
+            f"📅 Вернуть до: *{due_display}*"
+            f"{notes_line}"
+        ),
+        parse_mode="Markdown"
+    )
+    await update.message.reply_text(
+        f"✅ Договорились. Напомню {a['requester_name']} вернуть до {due_display}.",
+        parse_mode="Markdown"
+    )
+    return ConversationHandler.END
+
+
+# ── /return ────────────────────────────────────────────────────────────────
+
+async def cmd_return(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Borrower marks tool as returned."""
+    lng = lang(update)
+    tg_id = update.effective_user.id
+
+    # Find tools taken by this user
+    with db.get_conn() as conn:
+        rows = conn.execute("""
+            SELECT t.*, u.name as owner_name, u.tg_id as owner_tg_id
+            FROM tools t JOIN users u ON t.owner_id = u.tg_id
+            WHERE t.borrower_id = ? AND t.status = 'taken'
+        """, (tg_id,)).fetchall()
+    taken = [dict(r) for r in rows]
+
+    if not taken:
+        await update.message.reply_text("У тебя нет взятых инструментов.")
+        return
+
+    buttons = [[InlineKeyboardButton(
+        f"↩️ {t['name']} → {t['owner_name']}",
+        callback_data=f"return:{t['id']}:{t['owner_tg_id']}"
+    )] for t in taken]
+    await update.message.reply_text(
+        "Что возвращаешь?",
+        reply_markup=InlineKeyboardMarkup(buttons)
+    )
+
+
+async def return_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    _, tool_id_str, owner_tg_str = query.data.split(":")
+    tool_id = int(tool_id_str)
+    owner_tg = int(owner_tg_str)
+
+    tool = db.get_tool(tool_id)
+    returner = db.get_user(update.effective_user.id)
+
+    db.set_tool_status(tool_id, "free", borrower_id=None, due_date=None)
+    db.update_karma(update.effective_user.id, 1)  # karma for returning
+
+    await query.edit_message_text(f"✅ *{tool['name']}* возвращён!", parse_mode="Markdown")
+    await ctx.bot.send_message(
+        chat_id=owner_tg,
+        text=f"✅ *{returner['name']}* вернул *{tool['name']}*. Карма растёт 🌱",
+        parse_mode="Markdown"
+    )
+
+
+# ── Reminders (daily job) ──────────────────────────────────────────────────
+
+async def send_reminders(app):
+    # Due tomorrow → remind borrower
+    for tool in db.get_due_tomorrow_tools():
+        try:
+            await app.bot.send_message(
+                chat_id=tool["borrower_tg_id"],
+                text=(
+                    f"⏰ Напоминание: завтра нужно вернуть "
+                    f"*{tool['name']}* хозяину {tool['owner_name']}.\n"
+                    f"Нажми /return когда вернёшь."
+                ),
+                parse_mode="Markdown"
+            )
+        except Exception as e:
+            log.warning(f"Reminder failed: {e}")
+
+    # Overdue → notify both parties
+    for tool in db.get_overdue_tools():
+        try:
+            await app.bot.send_message(
+                chat_id=tool["borrower_tg_id"],
+                text=(
+                    f"🔴 *{tool['name']}* нужно было вернуть вчера.\n"
+                    f"Пожалуйста, договорись с {tool['owner_name']} или нажми /return."
+                ),
+                parse_mode="Markdown"
+            )
+            await app.bot.send_message(
+                chat_id=tool["owner_tg_id"],
+                text=(
+                    f"⚠️ *{tool['borrower_name']}* не вернул *{tool['name']}* в срок.\n"
+                    f"Можешь написать им напрямую."
+                ),
+                parse_mode="Markdown"
+            )
+        except Exception as e:
+            log.warning(f"Overdue notify failed: {e}")
+
+
+async def send_reminders_job(ctx: ContextTypes.DEFAULT_TYPE):
+    await send_reminders(ctx.application)
+
+
+# ── /help ──────────────────────────────────────────────────────────────────
+
+async def cmd_help(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    lng = lang(update)
+    await update.message.reply_text(t("welcome", lang=lng), parse_mode="Markdown")
+
+
+# ── App assembly ───────────────────────────────────────────────────────────
+
+def main():
+    db.init_db()
+
+    app = Application.builder().token(BOT_TOKEN).build()
+
+    # Registration + add-tool conversation
+    conv = ConversationHandler(
+        entry_points=[
+            CommandHandler("start", cmd_start),
+            MessageHandler(filters.PHOTO, receive_photo),
+            MessageHandler(filters.Document.IMAGE, receive_image_document),
+        ],
+        states={
+            ASK_NAME:     [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_name)],
+            ASK_LOCATION: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_location)],
+            CONFIRM_TOOL: [CallbackQueryHandler(confirm_callback, pattern=r"^confirm:")],
+            CORRECT_NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_correction)],
+        },
+        fallbacks=[CommandHandler("start", cmd_start)],
+        per_chat=False,
+        per_user=True,
+    )
+
+    # Approval + duration/notes conversation
+    approval_conv = ConversationHandler(
+        entry_points=[CallbackQueryHandler(approve_callback, pattern=r"^(approve|decline):")],
+        states={
+            ASK_DURATION: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_duration)],
+            ASK_NOTES:    [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, receive_notes),
+                CommandHandler("skip", skip_notes),
+            ],
+        },
+        fallbacks=[],
+        per_chat=False,
+        per_user=True,
+    )
+
+    app.add_handler(conv)
+    app.add_handler(approval_conv)
+    app.add_handler(CommandHandler("add",    cmd_add))
+    app.add_handler(CommandHandler("search", cmd_search))
+    app.add_handler(CommandHandler("location", cmd_location))
+    app.add_handler(CommandHandler("mine",   cmd_mine))
+    app.add_handler(CommandHandler("return", cmd_return))
+    app.add_handler(CommandHandler("help",   cmd_help))
+    app.add_handler(CallbackQueryHandler(request_callback, pattern=r"^req:"))
+    app.add_handler(CallbackQueryHandler(return_callback,  pattern=r"^return:"))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, plain_text_search))
+
+    # Daily reminders at 09:00. Uses python-telegram-bot JobQueue,
+    # so it starts inside the bot event loop.
+    if app.job_queue:
+        app.job_queue.run_daily(send_reminders_job, time=time(hour=9, minute=0))
+    else:
+        log.warning("JobQueue is not available; reminders are disabled. Install python-telegram-bot[job-queue].")
+
+    log.info("Toolstoy bot starting...")
+    app.run_polling(drop_pending_updates=True)
+
+
+if __name__ == "__main__":
+    main()

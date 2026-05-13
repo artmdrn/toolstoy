@@ -61,9 +61,21 @@ def init_db():
                 created_at      TEXT DEFAULT (datetime('now'))
             );
 
+            CREATE TABLE IF NOT EXISTS karma_events (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                tg_id       INTEGER NOT NULL REFERENCES users(tg_id),
+                delta       INTEGER NOT NULL,
+                reason      TEXT NOT NULL,
+                tool_id     INTEGER REFERENCES tools(id),
+                partner_id  INTEGER REFERENCES users(tg_id),
+                note        TEXT DEFAULT '',
+                created_at  TEXT DEFAULT (datetime('now'))
+            );
+
             CREATE INDEX IF NOT EXISTS idx_tools_owner   ON tools(owner_id);
             CREATE INDEX IF NOT EXISTS idx_tools_name    ON tools(name);
             CREATE INDEX IF NOT EXISTS idx_tools_status  ON tools(status);
+            CREATE INDEX IF NOT EXISTS idx_karma_events_user ON karma_events(tg_id);
         """)
         # Migrations for existing local SQLite DBs. CREATE TABLE IF NOT EXISTS
         # does not add columns to older databases.
@@ -178,11 +190,32 @@ def get_user_tools(owner_id: int) -> list[dict]:
 def get_tool(tool_id: int) -> dict | None:
     with get_conn() as conn:
         row = conn.execute("""
-            SELECT t.*, u.name as owner_name, u.username as owner_username
-            FROM tools t JOIN users u ON t.owner_id = u.tg_id
+            SELECT t.*, u.name as owner_name, u.username as owner_username,
+                   b.name as borrower_name, b.username as borrower_username
+            FROM tools t
+            JOIN users u ON t.owner_id = u.tg_id
+            LEFT JOIN users b ON t.borrower_id = b.tg_id
             WHERE t.id = ?
         """, (tool_id,)).fetchone()
         return dict(row) if row else None
+
+
+def update_tool_name(tool_id: int, owner_id: int, name: str) -> bool:
+    with get_conn() as conn:
+        cur = conn.execute("""
+            UPDATE tools SET name = ?, updated_at = datetime('now')
+            WHERE id = ? AND owner_id = ?
+        """, (name.strip(), tool_id, owner_id))
+        return cur.rowcount > 0
+
+
+def delete_tool(tool_id: int, owner_id: int) -> bool:
+    with get_conn() as conn:
+        cur = conn.execute("""
+            DELETE FROM tools
+            WHERE id = ? AND owner_id = ? AND status = 'free'
+        """, (tool_id, owner_id))
+        return cur.rowcount > 0
 
 
 # ── Requests ───────────────────────────────────────────────────────────────
@@ -247,9 +280,15 @@ def get_due_tomorrow_tools() -> list[dict]:
         return [dict(r) for r in rows]
 
 
-def update_karma(tg_id: int, delta: int):
+def update_karma(tg_id: int, delta: int, reason: str = "manual",
+                 tool_id: int | None = None, partner_id: int | None = None,
+                 note: str = ""):
     with get_conn() as conn:
         conn.execute("UPDATE users SET karma = karma + ? WHERE tg_id = ?", (delta, tg_id))
+        conn.execute("""
+            INSERT INTO karma_events (tg_id, delta, reason, tool_id, partner_id, note)
+            VALUES (?, ?, ?, ?, ?, ?)
+        """, (tg_id, delta, reason, tool_id, partner_id, note.strip()))
 
 
 def karma_level(karma: int) -> str:
@@ -258,4 +297,3 @@ def karma_level(karma: int) -> str:
     elif karma >= 5:
         return "🔨 Мастеровой"
     return "🌱 Пахарь"
-

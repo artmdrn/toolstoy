@@ -451,13 +451,13 @@ async def cmd_mine(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 due_dt = datetime.strptime(due, "%Y-%m-%d").date()
                 days_left = (due_dt - today).days
                 if days_left < 0:
-                    status = f"🔴 у {borrower} — просрочен на {abs(days_left)} дн."
+                    status = f"🔴 {borrower} держит, срок вышел на {abs(days_left)} дн."
                 elif days_left == 0:
-                    status = f"🟡 у {borrower} — вернуть сегодня"
+                    status = f"🟡 {borrower} держит, вернуть сегодня"
                 else:
-                    status = f"🟠 у {borrower} до {due_dt.strftime('%d.%m')} ({days_left} дн.)"
+                    status = f"🟠 {borrower} держит до {due_dt.strftime('%d.%m')} ({days_left} дн.)"
             else:
-                status = f"🟠 у {borrower}"
+                status = f"🟠 {borrower} держит"
             if tool.get("notes"):
                 status += f"\n   📝 {tool['notes']}"
             lines.append(f"*{tool['name']}* — {status}")
@@ -602,7 +602,7 @@ async def _finalise_approval(update: Update, ctx: ContextTypes.DEFAULT_TYPE, not
         parse_mode="Markdown"
     )
     await update.message.reply_text(
-        f"✅ Договорились. Напомню {a['requester_name']} вернуть до {due_display}.",
+        f"✅ Договорились: {a['requester_name']} вернёт до {due_display}.",
         parse_mode="Markdown"
     )
     return ConversationHandler.END

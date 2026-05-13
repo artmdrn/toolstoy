@@ -43,8 +43,8 @@ if not BOT_TOKEN:
 (
     ASK_NAME, ASK_LOCATION, CONFIRM_TOOL, CORRECT_NAME,
     ASK_DURATION, ASK_NOTES, EDIT_TOOL_NAME, EDIT_TOOL_PHOTO,
-    EDIT_TOOL_SYNONYMS, RETURN_OWNER_NOTE,
-) = range(10)
+    EDIT_TOOL_SYNONYMS, EDIT_TOOL_STORAGE, RETURN_OWNER_NOTE,
+) = range(11)
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────
@@ -89,10 +89,13 @@ def location_keyboard(lng: str = "ru") -> ReplyKeyboardMarkup:
 
 
 def mine_keyboard(tool: dict) -> InlineKeyboardMarkup:
+    visibility_icon = "🙈" if tool.get("is_public", 1) else "👁"
     buttons = [[
         InlineKeyboardButton("✏️", callback_data=f"mine_edit:{tool['id']}"),
         InlineKeyboardButton("📷", callback_data=f"mine_photo:{tool['id']}"),
         InlineKeyboardButton("🏷", callback_data=f"mine_syn:{tool['id']}"),
+        InlineKeyboardButton("📦", callback_data=f"mine_storage:{tool['id']}"),
+        InlineKeyboardButton(visibility_icon, callback_data=f"mine_visibility:{tool['id']}"),
     ]]
     if tool["status"] == "free":
         buttons[0].append(InlineKeyboardButton("🗑", callback_data=f"mine_delete:{tool['id']}"))
@@ -212,9 +215,13 @@ def format_synonyms(tool: dict) -> str:
 
 def mine_card_text(tool: dict) -> str:
     notes = f"\n📝 {tool['notes']}" if tool.get("notes") else ""
+    visibility = "в поиске" if tool.get("is_public", 1) else "скрыт из поиска"
+    storage = tool.get("storage_location") or "не указано"
     return (
         f"🔧 *{tool['name']}*\n"
         f"{owned_tool_status(tool)}\n"
+        f"👁 {visibility}\n"
+        f"📦 {storage}\n"
         f"🏷 {format_synonyms(tool)}"
         f"{notes}"
     )
@@ -587,6 +594,30 @@ async def mine_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
         )
         return EDIT_TOOL_SYNONYMS
 
+    if action == "mine_storage":
+        ctx.user_data["editing_tool_id"] = tool_id
+        current = tool.get("storage_location") or "не указано"
+        await query.message.reply_text(
+            f"Где лежит *{tool['name']}*?\nСейчас: {current}\n\n"
+            "Напишите место, например: `гараж, стеллаж 2` или /clear.",
+            parse_mode="Markdown",
+        )
+        return EDIT_TOOL_STORAGE
+
+    if action == "mine_visibility":
+        new_public = not bool(tool.get("is_public", 1))
+        ok = db.set_tool_public(tool_id, update.effective_user.id, new_public)
+        if not ok:
+            await query.answer("Не получилось обновить видимость", show_alert=True)
+            return ConversationHandler.END
+        tool["is_public"] = 1 if new_public else 0
+        await query.edit_message_reply_markup(reply_markup=mine_keyboard(tool))
+        await query.message.reply_text(
+            f"✅ *{tool['name']}* теперь {'виден в поиске' if new_public else 'скрыт из поиска'}.",
+            parse_mode="Markdown",
+        )
+        return ConversationHandler.END
+
     if action == "mine_delete":
         if tool["status"] != "free":
             await query.answer("Нельзя удалить инструмент, пока он у кого-то на руках", show_alert=True)
@@ -697,6 +728,39 @@ async def synonyms_choice_callback(update: Update, ctx: ContextTypes.DEFAULT_TYP
 
     ok = db.update_tool_synonyms(tool_id, update.effective_user.id, [])
     await query.edit_message_text("✅ Синонимы очищены." if ok else "Не получилось очистить синонимы.")
+    return ConversationHandler.END
+
+
+async def receive_tool_storage_edit(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    tool_id = ctx.user_data.pop("editing_tool_id", None)
+    if not tool_id:
+        await update.message.reply_text("Не нашёл инструмент для редактирования.")
+        return ConversationHandler.END
+
+    storage_location = update.message.text.strip()
+    if storage_location.startswith("/clear"):
+        storage_location = ""
+
+    ok = db.update_tool_storage_location(tool_id, update.effective_user.id, storage_location)
+    if not ok:
+        await update.message.reply_text("Не получилось обновить место хранения.")
+        return ConversationHandler.END
+
+    if storage_location:
+        await update.message.reply_text(f"✅ Запомнил: {storage_location}")
+    else:
+        await update.message.reply_text("✅ Место хранения очищено.")
+    return ConversationHandler.END
+
+
+async def clear_tool_storage(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    tool_id = ctx.user_data.pop("editing_tool_id", None)
+    if not tool_id:
+        await update.message.reply_text("Не нашёл инструмент для редактирования.")
+        return ConversationHandler.END
+
+    ok = db.update_tool_storage_location(tool_id, update.effective_user.id, "")
+    await update.message.reply_text("✅ Место хранения очищено." if ok else "Не получилось очистить место хранения.")
     return ConversationHandler.END
 
 
@@ -1130,7 +1194,7 @@ def main():
     # Owner tool management + owner-confirmed returns.
     management_conv = ConversationHandler(
         entry_points=[
-            CallbackQueryHandler(mine_callback, pattern=r"^mine_(view|edit|photo|syn|delete):\d+$"),
+            CallbackQueryHandler(mine_callback, pattern=r"^mine_(view|edit|photo|syn|storage|visibility|delete):\d+$"),
             CallbackQueryHandler(owner_return_from_mine_callback, pattern=r"^owner_return:\d+$"),
             CallbackQueryHandler(return_confirmation_callback, pattern=r"^return_(ok|no):\d+:\d+$"),
         ],
@@ -1144,6 +1208,10 @@ def main():
                 MessageHandler(filters.TEXT & ~filters.COMMAND, receive_tool_synonyms_edit),
                 CommandHandler("clear", clear_tool_synonyms),
                 CommandHandler("skip", keep_tool_synonyms),
+            ],
+            EDIT_TOOL_STORAGE: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, receive_tool_storage_edit),
+                CommandHandler("clear", clear_tool_storage),
             ],
             RETURN_OWNER_NOTE: [
                 MessageHandler(filters.TEXT & ~filters.COMMAND, receive_return_note),

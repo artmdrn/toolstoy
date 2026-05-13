@@ -45,6 +45,8 @@ def init_db():
                 category    TEXT,
                 synonyms    TEXT DEFAULT '',   -- JSON array, e.g. '["УШМ","болгарка"]'
                 photo_id    TEXT,
+                is_public   INTEGER DEFAULT 1,
+                storage_location TEXT DEFAULT '',
                 status      TEXT DEFAULT 'free',
                 borrower_id INTEGER,
                 due_date    TEXT,
@@ -81,6 +83,8 @@ def init_db():
         # does not add columns to older databases.
         _ensure_column(conn, "users", "location", "TEXT DEFAULT ''")
         _ensure_column(conn, "tools", "synonyms", "TEXT DEFAULT ''")
+        _ensure_column(conn, "tools", "is_public", "INTEGER DEFAULT 1")
+        _ensure_column(conn, "tools", "storage_location", "TEXT DEFAULT ''")
 
 
 # ── Users ──────────────────────────────────────────────────────────────────
@@ -145,6 +149,7 @@ def search_tools(query: str, limit: int = 10) -> list[dict]:
             SELECT t.*, u.name as owner_name, u.username as owner_username, u.location
             FROM tools t
             JOIN users u ON t.owner_id = u.tg_id
+            WHERE t.is_public = 1
             ORDER BY t.created_at DESC
         """).fetchall()
 
@@ -226,6 +231,24 @@ def update_tool_synonyms(tool_id: int, owner_id: int, synonyms: list[str]) -> bo
             UPDATE tools SET synonyms = ?, updated_at = datetime('now')
             WHERE id = ? AND owner_id = ?
         """, (syn_json, tool_id, owner_id))
+        return cur.rowcount > 0
+
+
+def set_tool_public(tool_id: int, owner_id: int, is_public: bool) -> bool:
+    with get_conn() as conn:
+        cur = conn.execute("""
+            UPDATE tools SET is_public = ?, updated_at = datetime('now')
+            WHERE id = ? AND owner_id = ?
+        """, (1 if is_public else 0, tool_id, owner_id))
+        return cur.rowcount > 0
+
+
+def update_tool_storage_location(tool_id: int, owner_id: int, storage_location: str) -> bool:
+    with get_conn() as conn:
+        cur = conn.execute("""
+            UPDATE tools SET storage_location = ?, updated_at = datetime('now')
+            WHERE id = ? AND owner_id = ?
+        """, (storage_location.strip(), tool_id, owner_id))
         return cur.rowcount > 0
 
 

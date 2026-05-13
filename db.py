@@ -46,6 +46,7 @@ def init_db():
                 synonyms    TEXT DEFAULT '',   -- JSON array, e.g. '["УШМ","болгарка"]'
                 photo_id    TEXT,
                 is_public   INTEGER DEFAULT 1,
+                description TEXT DEFAULT '',
                 storage_location TEXT DEFAULT '',
                 status      TEXT DEFAULT 'free',
                 borrower_id INTEGER,
@@ -84,6 +85,7 @@ def init_db():
         _ensure_column(conn, "users", "location", "TEXT DEFAULT ''")
         _ensure_column(conn, "tools", "synonyms", "TEXT DEFAULT ''")
         _ensure_column(conn, "tools", "is_public", "INTEGER DEFAULT 1")
+        _ensure_column(conn, "tools", "description", "TEXT DEFAULT ''")
         _ensure_column(conn, "tools", "storage_location", "TEXT DEFAULT ''")
 
 
@@ -165,6 +167,7 @@ def search_tools(query: str, limit: int = 10) -> list[dict]:
             item.get("name", ""),
             item.get("name_raw", ""),
             item.get("category", ""),
+            item.get("description", ""),
             " ".join(str(x) for x in synonyms),
         ]
         haystack = " ".join(haystack_parts).casefold()
@@ -231,6 +234,15 @@ def update_tool_synonyms(tool_id: int, owner_id: int, synonyms: list[str]) -> bo
             UPDATE tools SET synonyms = ?, updated_at = datetime('now')
             WHERE id = ? AND owner_id = ?
         """, (syn_json, tool_id, owner_id))
+        return cur.rowcount > 0
+
+
+def update_tool_description(tool_id: int, owner_id: int, description: str) -> bool:
+    with get_conn() as conn:
+        cur = conn.execute("""
+            UPDATE tools SET description = ?, updated_at = datetime('now')
+            WHERE id = ? AND owner_id = ?
+        """, (description.strip(), tool_id, owner_id))
         return cur.rowcount > 0
 
 

@@ -43,8 +43,9 @@ if not BOT_TOKEN:
 (
     ASK_NAME, ASK_LOCATION, CONFIRM_TOOL, CORRECT_NAME,
     ASK_DURATION, ASK_NOTES, EDIT_TOOL_NAME, EDIT_TOOL_PHOTO,
-    EDIT_TOOL_SYNONYMS, EDIT_TOOL_STORAGE, RETURN_OWNER_NOTE,
-) = range(11)
+    EDIT_TOOL_SYNONYMS, EDIT_TOOL_DESCRIPTION, EDIT_TOOL_STORAGE,
+    RETURN_OWNER_NOTE,
+) = range(12)
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────
@@ -94,6 +95,7 @@ def mine_keyboard(tool: dict) -> InlineKeyboardMarkup:
         InlineKeyboardButton("✏️", callback_data=f"mine_edit:{tool['id']}"),
         InlineKeyboardButton("📷", callback_data=f"mine_photo:{tool['id']}"),
         InlineKeyboardButton("🏷", callback_data=f"mine_syn:{tool['id']}"),
+        InlineKeyboardButton("📝", callback_data=f"mine_desc:{tool['id']}"),
         InlineKeyboardButton("📦", callback_data=f"mine_storage:{tool['id']}"),
         InlineKeyboardButton(visibility_icon, callback_data=f"mine_visibility:{tool['id']}"),
     ]]
@@ -101,7 +103,7 @@ def mine_keyboard(tool: dict) -> InlineKeyboardMarkup:
         buttons[0].append(InlineKeyboardButton("🗑", callback_data=f"mine_delete:{tool['id']}"))
     if tool["status"] == "taken":
         buttons.append([
-            InlineKeyboardButton("✅", callback_data=f"owner_return:{tool['id']}")
+            InlineKeyboardButton("✅ Принять возврат", callback_data=f"owner_return:{tool['id']}")
         ])
     return InlineKeyboardMarkup(buttons)
 
@@ -125,16 +127,19 @@ def confirm_delete_keyboard(tool_id: int) -> InlineKeyboardMarkup:
 
 def owner_return_keyboard(tool_id: int, borrower_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([[
-        InlineKeyboardButton("✅ Подтвердить возврат", callback_data=f"return_ok:{tool_id}:{borrower_id}"),
-        InlineKeyboardButton("Не вернули", callback_data=f"return_no:{tool_id}:{borrower_id}"),
+        InlineKeyboardButton("✅ Да, вернули", callback_data=f"return_ok:{tool_id}:{borrower_id}"),
+        InlineKeyboardButton("Отмена", callback_data=f"return_no:{tool_id}:{borrower_id}"),
     ]])
 
 
 def synonyms_edit_keyboard(tool_id: int) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[
-        InlineKeyboardButton("Оставить", callback_data=f"syn_keep:{tool_id}"),
-        InlineKeyboardButton("Очистить", callback_data=f"syn_clear:{tool_id}"),
-    ]])
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("Авто", callback_data=f"syn_auto:{tool_id}")],
+        [
+            InlineKeyboardButton("Оставить", callback_data=f"syn_keep:{tool_id}"),
+            InlineKeyboardButton("Очистить", callback_data=f"syn_clear:{tool_id}"),
+        ],
+    ])
 
 
 RU_GENDER_EXCEPTIONS = {
@@ -154,6 +159,32 @@ RU_ADJECTIVE_FORMS = {
     "busy": {"m": "занят", "f": "занята", "n": "занято", "pl": "заняты"},
     "free": {"m": "свободен", "f": "свободна", "n": "свободно", "pl": "свободны"},
     "returned": {"m": "возвращён", "f": "возвращена", "n": "возвращено", "pl": "возвращены"},
+}
+
+SYNONYM_RULES = {
+    "газонокос": ["газонокосилка", "косилка", "триммер", "мотокоса"],
+    "триммер": ["триммер", "мотокоса", "коса", "газонокосилка"],
+    "перфоратор": ["перфоратор", "бур", "дрель", "ударная дрель"],
+    "дрель": ["дрель", "шуруповерт", "сверло"],
+    "шуруповерт": ["шуруповерт", "дрель", "винтоверт"],
+    "болгар": ["болгарка", "УШМ", "угловая шлифмашина", "шлифмашина"],
+    "ушм": ["УШМ", "болгарка", "угловая шлифмашина"],
+    "шлиф": ["шлифмашина", "шлифовальная машина", "шлифовалка"],
+    "пила": ["пила", "электропила", "циркулярка", "ножовка"],
+    "циркуляр": ["циркулярка", "дисковая пила", "пила"],
+    "лобзик": ["лобзик", "электролобзик", "пила"],
+    "мойка": ["мойка", "мойка высокого давления", "керхер"],
+    "karcher": ["karcher", "керхер", "мойка высокого давления"],
+    "керхер": ["керхер", "karcher", "мойка высокого давления"],
+    "компрессор": ["компрессор", "насос"],
+    "лестниц": ["лестница", "стремянка"],
+    "стремян": ["стремянка", "лестница"],
+}
+
+POWER_SYNONYMS = {
+    "бензин": ["бензиновая", "бензиновый", "бензин"],
+    "электр": ["электрическая", "электрический", "электро"],
+    "аккум": ["аккумуляторная", "аккумуляторный", "аккум"],
 }
 
 
@@ -205,22 +236,52 @@ def parse_synonyms(text: str) -> list[str]:
     ]
 
 
-def format_synonyms(tool: dict) -> str:
+def unique_strings(items: list[str]) -> list[str]:
+    result = []
+    seen = set()
+    for item in items:
+        value = (item or "").strip()
+        key = value.casefold()
+        if value and key not in seen:
+            result.append(value)
+            seen.add(key)
+    return result
+
+
+def suggest_synonyms(name: str, category: str = "", description: str = "") -> list[str]:
+    haystack = f"{name} {category} {description}".casefold().replace("ё", "е")
+    suggestions = [name]
+    for trigger, values in SYNONYM_RULES.items():
+        if trigger in haystack:
+            suggestions.extend(values)
+    for trigger, values in POWER_SYNONYMS.items():
+        if trigger in haystack:
+            suggestions.extend(values)
+    return unique_strings(suggestions)
+
+
+def tool_synonyms(tool: dict) -> list[str]:
     try:
-        synonyms = json.loads(tool.get("synonyms") or "[]")
+        return json.loads(tool.get("synonyms") or "[]")
     except json.JSONDecodeError:
-        synonyms = []
+        return []
+
+
+def format_synonyms(tool: dict) -> str:
+    synonyms = tool_synonyms(tool)
     return ", ".join(synonyms) if synonyms else "нет"
 
 
 def mine_card_text(tool: dict) -> str:
     notes = f"\n📝 {tool['notes']}" if tool.get("notes") else ""
     visibility = "в поиске" if tool.get("is_public", 1) else "скрыт из поиска"
+    description = tool.get("description") or "не указано"
     storage = tool.get("storage_location") or "не указано"
     return (
         f"🔧 *{tool['name']}*\n"
         f"{owned_tool_status(tool)}\n"
         f"👁 {visibility}\n"
+        f"📝 {description}\n"
         f"📦 {storage}\n"
         f"🏷 {format_synonyms(tool)}"
         f"{notes}"
@@ -425,7 +486,7 @@ async def confirm_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> in
             name_raw=p["name_raw"],
             category=p["category"],
             photo_id=p["photo_id"],
-            synonyms=p.get("synonyms", []),
+            synonyms=unique_strings(p.get("synonyms", []) + suggest_synonyms(p["name"], p.get("category", ""))),
         )
         await query.edit_message_text(
             t("added", lang=lng, name=p["name"], added_word=ru_adj(p["name"], "added")),
@@ -457,7 +518,7 @@ async def receive_correction(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> 
         name_raw=p.get("name_raw", ""),
         category=p.get("category", "other"),
         photo_id=p.get("photo_id", ""),
-        synonyms=p.get("synonyms", []),
+        synonyms=unique_strings(p.get("synonyms", []) + suggest_synonyms(name, p.get("category", "other"))),
     )
     await update.message.reply_text(
         t("added", lang=lng, name=name, added_word=ru_adj(name, "added")),
@@ -492,10 +553,11 @@ async def cmd_search(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         is_mine = tool["owner_id"] == update.effective_user.id
         text = (
             f"🔧 *{tool['name']}*\n"
-            f"👤 {tool['owner_name']}"
+            + (f"📝 {tool['description']}\n" if tool.get("description") else "")
+            + f"👤 {tool['owner_name']}"
             + (f" · @{tool['owner_username']}" if tool['owner_username'] and is_mine else "")
             + f"\n📍 {tool['location'] or 'локация не указана'}\n"
-            f"📊 {ru_adj(tool['name'], 'free') if tool['status'] == 'free' else '🔴 ' + ru_adj(tool['name'], 'busy')}"
+            + f"📊 {ru_adj(tool['name'], 'free') if tool['status'] == 'free' else '🔴 ' + ru_adj(tool['name'], 'busy')}"
         )
         kb = None if is_mine or tool["status"] != "free" else tool_keyboard(tool["id"], lng)
         if tool.get("photo_id"):
@@ -594,6 +656,16 @@ async def mine_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
         )
         return EDIT_TOOL_SYNONYMS
 
+    if action == "mine_desc":
+        ctx.user_data["editing_tool_id"] = tool_id
+        current = tool.get("description") or "не указано"
+        await query.message.reply_text(
+            f"Примечание к *{tool['name']}* сейчас: {current}\n\n"
+            "Напишите описание, например: `бензиновая, самоходная` или /clear.",
+            parse_mode="Markdown",
+        )
+        return EDIT_TOOL_DESCRIPTION
+
     if action == "mine_storage":
         ctx.user_data["editing_tool_id"] = tool_id
         current = tool.get("storage_location") or "не указано"
@@ -643,6 +715,13 @@ async def receive_tool_name_edit(update: Update, ctx: ContextTypes.DEFAULT_TYPE)
     if not ok:
         await update.message.reply_text("Не получилось обновить инструмент.")
         return ConversationHandler.END
+
+    tool = db.get_tool(tool_id)
+    if tool:
+        merged_synonyms = unique_strings(
+            tool_synonyms(tool) + suggest_synonyms(name, tool.get("category", ""), tool.get("description", ""))
+        )
+        db.update_tool_synonyms(tool_id, update.effective_user.id, merged_synonyms)
 
     await update.message.reply_text(f"✅ Теперь это *{name}*.", parse_mode="Markdown")
     return ConversationHandler.END
@@ -726,8 +805,59 @@ async def synonyms_choice_callback(update: Update, ctx: ContextTypes.DEFAULT_TYP
         await query.edit_message_text("Ок, синонимы оставил как есть.")
         return ConversationHandler.END
 
+    if action == "syn_auto":
+        suggestions = suggest_synonyms(
+            tool["name"],
+            tool.get("category", ""),
+            tool.get("description", ""),
+        )
+        ok = db.update_tool_synonyms(tool_id, update.effective_user.id, suggestions)
+        text = f"✅ Подобрал: {', '.join(suggestions)}" if suggestions else "Не нашёл подходящих синонимов."
+        await query.edit_message_text(text if ok else "Не получилось обновить синонимы.")
+        return ConversationHandler.END
+
     ok = db.update_tool_synonyms(tool_id, update.effective_user.id, [])
     await query.edit_message_text("✅ Синонимы очищены." if ok else "Не получилось очистить синонимы.")
+    return ConversationHandler.END
+
+
+async def receive_tool_description_edit(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    tool_id = ctx.user_data.pop("editing_tool_id", None)
+    if not tool_id:
+        await update.message.reply_text("Не нашёл инструмент для редактирования.")
+        return ConversationHandler.END
+
+    description = update.message.text.strip()
+    if description.startswith("/clear"):
+        description = ""
+
+    ok = db.update_tool_description(tool_id, update.effective_user.id, description)
+    if not ok:
+        await update.message.reply_text("Не получилось обновить примечание.")
+        return ConversationHandler.END
+
+    tool = db.get_tool(tool_id)
+    if tool and description:
+        merged_synonyms = unique_strings(
+            tool_synonyms(tool) + suggest_synonyms(tool["name"], tool.get("category", ""), description)
+        )
+        db.update_tool_synonyms(tool_id, update.effective_user.id, merged_synonyms)
+
+    if description:
+        await update.message.reply_text(f"✅ Примечание сохранено: {description}")
+    else:
+        await update.message.reply_text("✅ Примечание очищено.")
+    return ConversationHandler.END
+
+
+async def clear_tool_description(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    tool_id = ctx.user_data.pop("editing_tool_id", None)
+    if not tool_id:
+        await update.message.reply_text("Не нашёл инструмент для редактирования.")
+        return ConversationHandler.END
+
+    ok = db.update_tool_description(tool_id, update.effective_user.id, "")
+    await update.message.reply_text("✅ Примечание очищено." if ok else "Не получилось очистить примечание.")
     return ConversationHandler.END
 
 
@@ -799,7 +929,12 @@ async def owner_return_from_mine_callback(update: Update, ctx: ContextTypes.DEFA
         await query.answer("Инструмент не числится на руках", show_alert=True)
         return ConversationHandler.END
 
-    return await ask_return_note(query, ctx, tool, tool["borrower_id"])
+    await query.message.reply_text(
+        f"Подтвердить, что *{tool['borrower_name']}* вернул *{tool['name']}*?",
+        parse_mode="Markdown",
+        reply_markup=owner_return_keyboard(tool_id, tool["borrower_id"]),
+    )
+    return ConversationHandler.END
 
 
 # ── Request flow ───────────────────────────────────────────────────────────
@@ -1018,14 +1153,7 @@ async def return_confirmation_callback(update: Update, ctx: ContextTypes.DEFAULT
         return ConversationHandler.END
 
     if action == "return_no":
-        borrower = db.get_user(borrower_id)
         await query.edit_message_text(f"Ок, *{tool['name']}* остаётся на руках.", parse_mode="Markdown")
-        if borrower:
-            await ctx.bot.send_message(
-                chat_id=borrower_id,
-                text=f"{tool['owner_name']} пока не подтвердил возврат *{tool['name']}*.",
-                parse_mode="Markdown",
-            )
         return ConversationHandler.END
 
     return await ask_return_note(query, ctx, tool, borrower_id)
@@ -1194,7 +1322,7 @@ def main():
     # Owner tool management + owner-confirmed returns.
     management_conv = ConversationHandler(
         entry_points=[
-            CallbackQueryHandler(mine_callback, pattern=r"^mine_(view|edit|photo|syn|storage|visibility|delete):\d+$"),
+            CallbackQueryHandler(mine_callback, pattern=r"^mine_(view|edit|photo|syn|desc|storage|visibility|delete):\d+$"),
             CallbackQueryHandler(owner_return_from_mine_callback, pattern=r"^owner_return:\d+$"),
             CallbackQueryHandler(return_confirmation_callback, pattern=r"^return_(ok|no):\d+:\d+$"),
         ],
@@ -1204,10 +1332,14 @@ def main():
                 MessageHandler(filters.PHOTO | filters.Document.IMAGE, receive_tool_photo_edit),
             ],
             EDIT_TOOL_SYNONYMS: [
-                CallbackQueryHandler(synonyms_choice_callback, pattern=r"^syn_(keep|clear):\d+$"),
+                CallbackQueryHandler(synonyms_choice_callback, pattern=r"^syn_(auto|keep|clear):\d+$"),
                 MessageHandler(filters.TEXT & ~filters.COMMAND, receive_tool_synonyms_edit),
                 CommandHandler("clear", clear_tool_synonyms),
                 CommandHandler("skip", keep_tool_synonyms),
+            ],
+            EDIT_TOOL_DESCRIPTION: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, receive_tool_description_edit),
+                CommandHandler("clear", clear_tool_description),
             ],
             EDIT_TOOL_STORAGE: [
                 MessageHandler(filters.TEXT & ~filters.COMMAND, receive_tool_storage_edit),

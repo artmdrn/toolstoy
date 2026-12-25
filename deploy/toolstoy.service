@@ -1,0 +1,22 @@
+# /etc/systemd/system/toolstoy.service — see "Сервер" in README.md
+[Unit]
+Description=Toolstoy Telegram bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=toolstoy
+WorkingDirectory=/opt/toolstoy
+EnvironmentFile=/opt/toolstoy/.env
+Environment=DB_PATH=/var/lib/toolstoy/toolstoy.db
+ExecStart=/opt/toolstoy/venv/bin/python bot.py
+StateDirectory=toolstoy
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

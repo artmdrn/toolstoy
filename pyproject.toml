@@ -1,0 +1,13 @@
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = [
+    # Every dialog here is per user, not per message, on purpose.
+    "ignore:If 'per_message=False'",
+    "ignore:Ignoring `conversation_timeout`",
+]
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "B"]

@@ -1,112 +1,102 @@
-# 🔧 Toolstoy Bot
+# 🔧 Toolstoy
 
-Telegram-бот для обмена инструментами в районе. Фото → AI распознаёт → сосед одалживает.
+Telegram-бот, через который соседи одалживают друг другу инструменты.
+Сфотографируй дрель → Claude поймёт, что это дрель → сосед найдёт её поиском и попросит → ты разрешишь на три дня → бот напомнит вернуть.
 
-## Запуск за 5 минут
+*A Russian-language Telegram bot for lending tools between neighbours: photo in, searchable tool out, with requests, due dates and reminders.*
 
-### 1. Получи токены
+## Запуск
 
-- **BotFather** → `/newbot` → скопируй `BOT_TOKEN`
-- **Anthropic** → https://console.anthropic.com → API key
+Нужен Python 3.11+ и два ключа:
 
-### 2. Настрой окружение
-
-```bash
-cp .env.example .env
-# вставь токены в .env
-```
-
-`.env`:
-```
-BOT_TOKEN=7123456789:AAF...
-ANTHROPIC_API_KEY=sk-ant-...
-DB_PATH=toolstoy.db
-```
-
-### 3. Установи и запусти
+- **Telegram**: [@BotFather](https://t.me/BotFather) → `/newbot` → `BOT_TOKEN`
+- **Claude**: [platform.claude.com](https://platform.claude.com) → API key → `ANTHROPIC_API_KEY`. Без него бот тоже работает, но названия придётся вводить руками.
 
 ```bash
+cp .env.example .env            # вставь ключи
 python -m venv venv
-source venv/bin/activate       # Windows: venv\Scripts\activate
+source venv/bin/activate        # Windows: venv\Scripts\activate
 pip install -r requirements.txt
 python bot.py
 ```
 
-База данных создаётся автоматически при первом запуске.
+База (один файл SQLite) создаётся при первом запуске. Напиши боту `/start` и отправь фото.
 
----
-
-## Команды бота
+## Команды
 
 | Команда | Действие |
 |---------|----------|
-| `/start` | Регистрация |
-| `/search перфоратор` | Найти инструмент |
-| `/mine` | Мои инструменты |
-| `/help` | Справка |
 | *(фото)* | Добавить инструмент |
-| *(любой текст)* | Поиск |
+| *(любой текст)* или `/search перфоратор` | Найти инструмент |
+| `/mine` | Мои инструменты: переименовать, сменить фото, спрятать из поиска, удалить, принять возврат |
+| `/return` | Вернуть взятое |
+| `/location Manosque` | Сменить район |
+| `/cancel` | Выйти из начатого диалога |
+| `/help` | Справка |
 
----
+## Что видят соседи
 
-## Деплой на сервер (VPS/Railway/Fly.io)
+Имя, название, описание и фото инструмента и примерное место: координаты округляются примерно до километра. Где именно лежит инструмент («гараж, стеллаж 2»), видит только хозяин. Контакт хозяина сосед получает только после того, как тот разрешит взять инструмент.
+
+Фото отправляются в Claude API для распознавания.
+
+## Настройки
+
+Всё задаётся в `.env`, обязателен только `BOT_TOKEN`.
+
+| Переменная | По умолчанию | Зачем |
+|---|---|---|
+| `ANTHROPIC_MODEL` | `claude-sonnet-5-6` | Модель для распознавания |
+| `DB_PATH` | `toolstoy.db` | Где лежит база |
+| `TIMEZONE` | `Europe/Paris` | Сроки и напоминания (в 9:00) |
+| `IMAGE_MAX_PX` | `768` | До какого размера сжимать фото перед отправкой |
+| `IMAGE_JPEG_QUALITY` | `82` | Качество сжатия |
+
+Поиск бесплатный, деньги тратит только распознавание фото. Точное число токенов на каждое фото бот пишет в лог.
+
+Модели Claude со временем отключают. Если бот вдруг перестал узнавать все фото подряд, а в логе `not_found_error`, поставь в `ANTHROPIC_MODEL` [актуальную модель](https://platform.claude.com/docs/en/about-claude/models/overview).
+
+## Сервер
+
+Боту нужен постоянно работающий процесс и диск, который не стирается (на бесплатных PaaS база пропадёт при первом же деплое). Подойдёт любая маленькая Linux-машина:
 
 ```bash
-# Railway (бесплатный tier хватит для MVP)
-railway login
-railway new
-railway add --plugin postgresql   # опционально, если рост базы
-railway up
+sudo useradd --system --home /opt/toolstoy toolstoy
+sudo git clone https://github.com/artmdrn/toolstoy /opt/toolstoy
+cd /opt/toolstoy
+sudo python3 -m venv venv && sudo venv/bin/pip install -r requirements.txt
+sudo install -o toolstoy -m 600 .env.example .env && sudo nano .env
+sudo cp deploy/toolstoy.service /etc/systemd/system/
+sudo systemctl enable --now toolstoy
+journalctl -u toolstoy -f
 ```
 
-Либо просто запустить на любом Linux-сервере за €3/мес (Hetzner CX11).
+Вся база в `/var/lib/toolstoy/toolstoy.db`. Копия на ходу: `sqlite3 toolstoy.db ".backup copy.db"`.
 
----
+Один `BOT_TOKEN` может использовать только один запущенный бот.
 
-## Стоимость токенов
+## Разработка
 
-| Операция | Токены | Стоимость |
-|----------|--------|-----------|
-| Распознавание фото (512px) | ~420 | ~$0.001 |
-| Поиск | 0 | $0 |
-| 1000 добавлений | ~420k | ~$1.26 |
-
----
-
-## Структура
-
-```
-toolstoy/
-├── bot.py          # Telegram handlers, conversation flows
-├── db.py           # SQLite (swap to Postgres: изменить DB_PATH)  
-├── ai.py           # Claude vision + сжатие изображений
-├── i18n.py         # RU/FR/EN строки
-└── requirements.txt
+```bash
+pip install -r requirements-dev.txt
+pytest
+ruff check .
 ```
 
----
+Тесты прогоняют настоящие обработчики через поддельный Telegram (`tests/conftest.py`), ключи и сеть не нужны.
 
-## Roadmap
+```
+bot.py       диалоги и кнопки
+db.py        SQLite
+ai.py        сжатие фото и распознавание
+i18n.py      тексты
+deploy/      юнит systemd
+```
 
-- **v0** ✅ Фото → AI → база → поиск → запрос → одобрение
-- **v1** Геолокация, группы по кварталу
-- **v2** Фото при выдаче/возврате, история
-- **v3** Мультиязычность (FR, EN)
-- **v4** Страховка за €0.50/день
+## Дальше
 
-## Patch notes
+- Французский и английский: переведено только приветствие, остальные тексты в `i18n.py` и `bot.py` ждут перевода
+- Группы по кварталу и поиск по расстоянию
+- Фото при выдаче и возврате
 
-- Search is now case-insensitive for Cyrillic and Latin queries using Python `casefold()` instead of SQLite `LIKE`.
-- Search also checks Russian synonyms, English synonyms, English name, and category.
-- Image recognition accepts both Telegram photos and images sent as files.
-- Claude JSON parsing is more tolerant, and `max_tokens` was increased to reduce truncated responses.
-- You can override the Claude model with `ANTHROPIC_MODEL` in `.env`.
-
-## Patch notes v3
-
-- Image recognition already downsizes before Claude; now size/quality are configurable with `IMAGE_MAX_PX` and `IMAGE_JPEG_QUALITY`.
-- Search results now include the saved tool photo when `photo_id` exists.
-- `Маноск` is no longer hard-coded in search results.
-- New users are asked for location during `/start` onboarding.
-- Existing users can set/change it with `/location Manosque`.
-- Existing SQLite databases are migrated automatically for the `location` and `synonyms` columns.
+Apache-2.0

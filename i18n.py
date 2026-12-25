@@ -1,18 +1,22 @@
 """
 Toolstoy i18n — Russian MVP, ready to extend.
 Usage: t("welcome", lang="ru")
+
+Strings are Telegram HTML. Values passed to t() come from users, so they are escaped.
 """
+
+from html import escape
 
 STRINGS = {
     "ru": {
         # Onboarding
         "welcome": (
-            "🔧 *Toolstoy* — гараж всего района.\n\n"
+            "🔧 <b>Toolstoy</b> — гараж всего района.\n\n"
             "Добавляй инструменты фото, одалживай у соседей.\n\n"
-            "*/add* — добавить инструмент\n"
-            "*/search* [запрос] — найти\n"
-            "*/mine* — мои инструменты\n"
-            "*/help* — помощь"
+            "<b>/add</b> — добавить инструмент\n"
+            "<b>/search</b> [запрос] — найти\n"
+            "<b>/mine</b> — мои инструменты\n"
+            "<b>/help</b> — помощь"
         ),
         "ask_name": "Как вас зовут? (отображается соседям)",
         "ask_location": "Где вы находитесь? Отправьте геолокацию кнопкой ниже или напишите город/район текстом.",
@@ -24,7 +28,7 @@ STRINGS = {
         "send_photo": "📷 Отправь фото инструмента — распознаю автоматически.",
         "recognizing": "🔍 Определяю...",
         "recognized": (
-            "Определил: *{name}*\n"
+            "Определил: <b>{name}</b>\n"
             "Категория: {category}\n"
             "Уверенность: {confidence}\n\n"
             "Добавляем?"
@@ -33,19 +37,19 @@ STRINGS = {
         "confidence_medium": "средняя ⚠️",
         "confidence_low": "низкая ❌",
         "ask_correct_name": "Введи правильное название:",
-        "added": "✅ *{name}* {added_word} в базу!\nСоседи смогут найти и попросить.",
+        "added": "✅ <b>{name}</b> {added_word} в базу!\nСоседи смогут найти и попросить.",
         "cancelled": "Отменено.",
 
         # Search
         "search_prompt": "🔍 Что ищешь? Напиши название инструмента.",
         "search_results": "Найдено {count}:",
         "search_empty": "Ничего не найдено. Может, у тебя есть такой? /add",
-        "tool_item": "🔧 *{name}*\n👤 {owner} · {location}\n",
+        "tool_item": "🔧 <b>{name}</b>\n👤 {owner} · {location}\n",
 
         # Request flow
         "request_sent": "✉️ Запрос отправлен {owner}. Жди ответа!",
         "request_received": (
-            "📩 *{requester}* хочет одолжить вашу *{tool}*.\n"
+            "📩 <b>{requester}</b> хочет одолжить вашу <b>{tool}</b>.\n"
             "Разрешить?"
         ),
         "request_approved": "✅ {owner} разрешил! Напишите им: @{username}",
@@ -56,7 +60,7 @@ STRINGS = {
         # My tools
         "mine_empty": "У вас нет инструментов в базе. /add — добавить.",
         "mine_header": "🗂 Ваши инструменты ({count}):",
-        "mine_item": "• *{name}* — {status}",
+        "mine_item": "• <b>{name}</b> — {status}",
         "status_free": "свободен",
         "status_taken": "на руках у {borrower}",
 
@@ -70,21 +74,21 @@ STRINGS = {
     },
     "fr": {
         "welcome": (
-            "🔧 *Toolstoy* — le garage partagé du quartier.\n\n"
+            "🔧 <b>Toolstoy</b> — le garage partagé du quartier.\n\n"
             "Ajoutez vos outils en photo, empruntez chez vos voisins.\n\n"
-            "*/add* — ajouter un outil\n"
-            "*/search* [recherche] — chercher\n"
-            "*/mine* — mes outils"
+            "<b>/add</b> — ajouter un outil\n"
+            "<b>/search</b> [recherche] — chercher\n"
+            "<b>/mine</b> — mes outils"
         ),
         # ... (same keys, French values — fill in v1)
     },
     "en": {
         "welcome": (
-            "🔧 *Toolstoy* — your neighbourhood's shared garage.\n\n"
+            "🔧 <b>Toolstoy</b> — your neighbourhood's shared garage.\n\n"
             "Add tools by photo, borrow from neighbours.\n\n"
-            "*/add* — add a tool\n"
-            "*/search* [query] — find tools\n"
-            "*/mine* — my tools"
+            "<b>/add</b> — add a tool\n"
+            "<b>/search</b> [query] — find tools\n"
+            "<b>/mine</b> — my tools"
         ),
         # ... (fill in v1)
     },
@@ -98,4 +102,6 @@ def t(key: str, lang: str = DEFAULT_LANG, **kwargs) -> str:
     lang_strings = STRINGS.get(lang, STRINGS[DEFAULT_LANG])
     # Fallback chain: requested lang → Russian → key
     text = lang_strings.get(key) or STRINGS[DEFAULT_LANG].get(key) or key
-    return text.format(**kwargs) if kwargs else text
+    if not kwargs:
+        return text
+    return text.format(**{k: escape(str(v), quote=False) for k, v in kwargs.items()})

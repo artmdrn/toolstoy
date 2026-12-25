@@ -1,5 +1,5 @@
-python-telegram-bot[job-queue]==21.6
-anthropic>=0.30
-Pillow>=10.0
-python-dotenv>=1.0
-apscheduler>=3.10
+python-telegram-bot[job-queue]==22.8
+anthropic==2.25.0
+Pillow==13.0.0
+python-dotenv>=1.0,<2
+tzdata  # time zones on Windows and slim containers

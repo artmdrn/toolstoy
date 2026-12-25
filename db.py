@@ -1,21 +1,23 @@
-"""
-Toolstoy DB — SQLite for MVP.
-Swap to Postgres by changing DB_URL in .env (SQLAlchemy-compatible).
-"""
+"""Toolstoy DB — one SQLite file, path in DB_PATH."""
 
-import sqlite3
+import json
 import os
-from datetime import datetime
-from pathlib import Path
+import sqlite3
+from contextlib import contextmanager
+from datetime import date, timedelta
 
-DB_PATH = os.getenv("DB_PATH", "toolstoy.db")
 
-
+@contextmanager
 def get_conn():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")  # safe for concurrent reads
-    return conn
+    """One transaction: commit on success, roll back on error, always close."""
+    conn = sqlite3.connect(os.getenv("DB_PATH") or "toolstoy.db")
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")  # safe for concurrent reads
+        with conn:
+            yield conn
+    finally:
+        conn.close()
 
 
 def _ensure_column(conn, table: str, column: str, definition: str):
@@ -114,6 +116,12 @@ def set_user_name(tg_id: int, name: str):
         conn.execute("UPDATE users SET name = ? WHERE tg_id = ?", (name, tg_id))
 
 
+def set_username(tg_id: int, username: str):
+    """People change their @username; keep the one we show to neighbours current."""
+    with get_conn() as conn:
+        conn.execute("UPDATE users SET username = ? WHERE tg_id = ?", (username, tg_id))
+
+
 def set_user_location(tg_id: int, location: str):
     with get_conn() as conn:
         conn.execute("UPDATE users SET location = ? WHERE tg_id = ?", (location.strip(), tg_id))
@@ -123,7 +131,6 @@ def set_user_location(tg_id: int, location: str):
 
 def add_tool(owner_id: int, name: str, name_raw: str, category: str,
              photo_id: str, synonyms: list[str] | None = None) -> int:
-    import json
     syn_json = json.dumps(synonyms or [], ensure_ascii=False)
     with get_conn() as conn:
         cur = conn.execute("""
@@ -140,8 +147,6 @@ def search_tools(query: str, limit: int = 10, viewer_id: int | None = None) -> l
     SQLite LIKE/LOWER are not reliably case-insensitive for Cyrillic,
     so for the small MVP database we fetch rows and use Python casefold().
     """
-    import json
-
     q = (query or "").strip().casefold()
     if not q:
         return []
@@ -197,6 +202,17 @@ def get_user_tools(owner_id: int) -> list[dict]:
         return [dict(r) for r in rows]
 
 
+def get_borrowed_tools(borrower_id: int) -> list[dict]:
+    with get_conn() as conn:
+        rows = conn.execute("""
+            SELECT t.*, u.name as owner_name
+            FROM tools t JOIN users u ON t.owner_id = u.tg_id
+            WHERE t.borrower_id = ? AND t.status = 'taken'
+            ORDER BY t.due_date
+        """, (borrower_id,)).fetchall()
+        return [dict(r) for r in rows]
+
+
 def get_tool(tool_id: int) -> dict | None:
     with get_conn() as conn:
         row = conn.execute("""
@@ -229,7 +245,6 @@ def update_tool_photo(tool_id: int, owner_id: int, photo_id: str) -> bool:
 
 
 def update_tool_synonyms(tool_id: int, owner_id: int, synonyms: list[str]) -> bool:
-    import json
     syn_json = json.dumps(synonyms, ensure_ascii=False)
     with get_conn() as conn:
         cur = conn.execute("""
@@ -285,6 +300,33 @@ def create_request(tool_id: int, requester_id: int) -> int:
         return cur.lastrowid
 
 
+def has_pending_request(tool_id: int, requester_id: int) -> bool:
+    """Asked within the last day and not answered yet. After a day people may ask again."""
+    with get_conn() as conn:
+        return conn.execute("""
+            SELECT 1 FROM requests
+            WHERE tool_id = ? AND requester_id = ? AND status = 'pending'
+              AND created_at > datetime('now', '-1 day')
+        """, (tool_id, requester_id)).fetchone() is not None
+
+
+def approve_request(request_id: int, owner_id: int, due_date: str, notes: str) -> bool:
+    """
+    Lend the tool to the requester. All or nothing: False if the request was already
+    answered, or the tool is gone, lent to someone else, or not this owner's.
+    """
+    with get_conn() as conn:
+        lent = conn.execute("""
+            UPDATE tools SET status = 'taken', due_date = ?, notes = ?, updated_at = datetime('now'),
+                             borrower_id = (SELECT requester_id FROM requests WHERE id = ?)
+            WHERE id = (SELECT tool_id FROM requests WHERE id = ? AND status = 'pending')
+              AND owner_id = ? AND status = 'free'
+        """, (due_date, notes, request_id, request_id, owner_id)).rowcount > 0
+        if lent:
+            conn.execute("UPDATE requests SET status = 'approved' WHERE id = ?", (request_id,))
+        return lent
+
+
 def get_request(request_id: int) -> dict | None:
     with get_conn() as conn:
         row = conn.execute("SELECT * FROM requests WHERE id = ?", (request_id,)).fetchone()
@@ -306,23 +348,23 @@ def set_tool_status(tool_id: int, status: str, borrower_id: int | None = None,
         """, (status, borrower_id, due_date, notes, tool_id))
 
 
-def get_overdue_tools() -> list[dict]:
+def get_overdue_tools(today: date) -> list[dict]:
     """All tools past due_date that are still 'taken'."""
     with get_conn() as conn:
         rows = conn.execute("""
-            SELECT t.*, u.name as owner_name, u.tg_id as owner_tg_id,
+            SELECT t.*, u.name as owner_name, u.tg_id as owner_tg_id, u.username as owner_username,
                    b.name as borrower_name, b.tg_id as borrower_tg_id, b.username as borrower_username
             FROM tools t
             JOIN users u ON t.owner_id = u.tg_id
             JOIN users b ON t.borrower_id = b.tg_id
             WHERE t.status = 'taken'
               AND t.due_date IS NOT NULL
-              AND t.due_date < date('now')
-        """).fetchall()
+              AND t.due_date < ?
+        """, (today.isoformat(),)).fetchall()
         return [dict(r) for r in rows]
 
 
-def get_due_tomorrow_tools() -> list[dict]:
+def get_due_tomorrow_tools(today: date) -> list[dict]:
     """Tools due tomorrow — for advance reminder."""
     with get_conn() as conn:
         rows = conn.execute("""
@@ -332,8 +374,8 @@ def get_due_tomorrow_tools() -> list[dict]:
             JOIN users u ON t.owner_id = u.tg_id
             JOIN users b ON t.borrower_id = b.tg_id
             WHERE t.status = 'taken'
-              AND t.due_date = date('now', '+1 day')
-        """).fetchall()
+              AND t.due_date = ?
+        """, ((today + timedelta(days=1)).isoformat(),)).fetchall()
         return [dict(r) for r in rows]
 
 
